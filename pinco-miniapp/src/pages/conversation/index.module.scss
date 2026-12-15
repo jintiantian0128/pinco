@@ -1358,6 +1358,7 @@
   display: flex;
   align-items: flex-end;
   gap: 12rpx;
+  min-width: 0;
   background: $color-bg-page;
   border-radius: 28rpx;
   padding: 10rpx 12rpx;
@@ -1391,8 +1392,35 @@
   flex-shrink: 0;
 }
 
+.composerAction {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8rpx;
+  width: 104rpx;
+  flex: 0 0 104rpx;
+}
+
+.composerActionWithVoice {
+  width: 180rpx;
+  flex-basis: 180rpx;
+}
+
+.sendButtonIdle {
+  background: #E5E7EB;
+  color: #9CA3AF;
+}
+
 .sendButtonDisabled {
   opacity: 0.55;
+}
+
+.chatDeliveryStatus {
+  display: block;
+  padding: 14rpx 0;
+  color: $color-text-secondary;
+  font-size: 23rpx;
+  text-align: center;
 }
 
 .thinkingBubble {
@@ -1522,12 +1550,17 @@
 }
 
 .textarea {
-  flex: 1;
-  min-height: 72rpx;
-  max-height: 200rpx;
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  height: 96rpx;
+  min-height: 96rpx;
+  max-height: 96rpx;
+  box-sizing: border-box;
+  overflow-y: auto;
   font-size: $font-size-md;
   line-height: $line-height-normal;
-  padding: 14rpx 0;
+  padding: 8rpx 0;
 }
 
 /* ---- 录音状态提示：不覆盖页面、不拦截第二次点按或松手 ---- */
