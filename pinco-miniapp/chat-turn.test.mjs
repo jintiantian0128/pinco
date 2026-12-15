@@ -12,13 +12,13 @@ const storeCode = transpile(src('./src/store/usePincoStore.ts'))
 const composerSource = ts.createSourceFile('conversation.tsx', src('./src/pages/conversation/index.tsx'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 const composerHandlers = new Map()
 function findComposerHandlers(node) {
-  if (ts.isVariableDeclaration(node) && ['handleSend', 'syncComposerFinalValue'].includes(node.name.getText(composerSource))) {
+  if (ts.isVariableDeclaration(node) && ['handleSend', 'syncComposerFinalValue', 'updateDraft', 'mirrorDraft'].includes(node.name.getText(composerSource))) {
     composerHandlers.set(node.name.getText(composerSource), node.getText(composerSource))
   }
   ts.forEachChild(node, findComposerHandlers)
 }
 findComposerHandlers(composerSource)
-const composerCode = transpile([...composerHandlers.values()].map((source) => `const ${source}`).join('\n') + '\nexports.handleSend = handleSend; exports.sync = syncComposerFinalValue;')
+const composerCode = transpile([...composerHandlers.values()].map((source) => `const ${source}`).join('\n') + '\nexports.handleSend = handleSend; exports.sync = syncComposerFinalValue; exports.updateDraft = updateDraft;')
 const deferred = () => {
   let resolve
   const promise = new Promise((done) => { resolve = done })
@@ -75,17 +75,22 @@ function harness({ bootstrap, reply, stored = new Map(), clock = Date } = {}) {
 
 function composer(store, initialValue) {
   const draftRef = { current: initialValue }, draftRevisionRef = { current: 0 }
+  const editorCommandId = { current: 0 }, draftCaretRef = { current: { start: 0, end: 0 } }
+  const commands = []
   const exports = {}
-  const updateDraft = (value) => {
-    if (value !== draftRef.current) draftRevisionRef.current++
-    draftRef.current = value
-  }
   vm.runInNewContext(composerCode, {
-    exports, usePincoStore: store, draftRef, draftRevisionRef, updateDraft,
-    submittedNativeValueRef: { current: null }, draftCaretRef: { current: {} }, editingMessageId: null,
+    exports, usePincoStore: store, draftRef, draftRevisionRef, editorCommandId,
+    setDraft() {}, setEditorCommand: (command) => commands.push(command), draftCaretRef, editingMessageId: null,
     sendMessage: (...args) => store.getState().sendMessage(...args),
   })
-  return { ...exports, updateDraft, value: () => draftRef.current }
+  return {
+    updateDraft: exports.updateDraft,
+    handleSend: (value) => exports.handleSend(typeof value === 'string' ? { detail: { value, commandId: editorCommandId.current } } : undefined),
+    sync: (value, commandId = editorCommandId.current) => exports.sync({ detail: { value, commandId } }),
+    edit: (value, cursor) => exports.sync({ detail: { value, cursor, commandId: editorCommandId.current } }, true),
+    selection: (selectionStart, selectionEnd) => exports.sync({ detail: { selectionStart, selectionEnd, commandId: editorCommandId.current } }),
+    commands, cursor: () => draftCaretRef.current, value: () => draftRef.current,
+  }
 }
 
 test('cold start accepts one submission; rejects the second before the first network call', async () => {
@@ -120,7 +125,7 @@ test('waiting keeps the latest keyboard input; late blur cannot resurrect a subm
   const ui = composer(h, '你好')
   const first = ui.handleSend('你好世界')
   assert.equal(ui.value(), '')
-  ui.sync('你好世界')
+  ui.sync('你好世界', 0)
   assert.equal(ui.value(), '')
   await ui.handleSend('第二句保留')
   assert.equal(ui.value(), '第二句保留')
@@ -269,4 +274,59 @@ test('timeout before a receipt is reported as unconfirmed, and the original requ
   await h.getState().sendMessage(failure.quickActions[0].prompt, 'text', undefined, failure.quickActions[0])
   assert.equal(h.chatCalls[0].data.request_id, h.chatCalls[1].data.request_id)
   assert.equal(h.getState().messages.filter((item) => item.role === 'user').length, 1)
+})
+
+test('native editing, selection, and composition emit results without rewriting value, focus, or caret', () => {
+  let config
+  vm.runInNewContext(src('./src/native/chat-editor/index.js'), { Component: (value) => { config = value } })
+  const writes = [], events = []
+  const native = {
+    data: config.data,
+    setData(patch) { writes.push(patch); this.data = { ...this.data, ...patch } },
+    triggerEvent(name, detail) { events.push({ name, detail }) },
+    ...config.methods,
+  }
+  const dispatch = (method, detail, commandId = 0) => native[method]({ currentTarget: { dataset: { commandId } }, detail })
+  dispatch('onInput', { value: '甲乙丁戊', cursor: 2 })
+  dispatch('onInput', { value: '甲丁戊', cursor: 1 })
+  dispatch('onSelection', { selectionStart: 1, selectionEnd: 2 })
+  dispatch('onInput', { value: '甲替换戊', cursor: 3 })
+  dispatch('onCompositionEnd', { value: '甲替换戊\n第二行（语音转写）', cursor: 13 })
+  assert.equal(writes.length, 0)
+  assert.deepEqual(events.map(({ name, detail }) => [name, detail.cursor]), [
+    ['draftedit', 2], ['draftedit', 1], ['draftselection', undefined], ['draftedit', 3], ['draftfinal', 13],
+  ])
+  const clear = { id: 1, value: '', focus: false, start: 0, end: 0 }
+  config.properties.command.observer.call(native, clear)
+  config.properties.command.observer.call(native, clear)
+  dispatch('onBlur', { value: '应忽略的旧框文字', cursor: 9 })
+  assert.equal(writes.length, 1)
+  assert.equal(events.length, 5)
+  dispatch('onInput', { value: '继续输入', cursor: 4 }, 1)
+  assert.equal(events.at(-1).detail.value, '继续输入')
+})
+
+test('middle deletes, selection replacement, and multiline inserts keep the native cursor during a reply', async () => {
+  const result = deferred()
+  const h = harness({ reply: () => result.promise })
+  const ui = composer(h, '先发第一问')
+  const first = ui.handleSend()
+  assert.equal(ui.commands.length, 1) // Only the explicitly accepted send clears.
+  for (const [value, cursor] of [
+    ['甲乙丙丁戊', 3], ['甲乙丁戊', 2], ['甲丁戊', 1],
+    ['甲语音转写戊', 5], ['甲语音转写\n第二行戊', 9],
+  ]) {
+    ui.edit(value, cursor)
+    assert.equal(ui.value(), value)
+    assert.equal(ui.cursor().start, cursor)
+    assert.equal(ui.cursor().end, cursor)
+    assert.equal(ui.commands.length, 1)
+  }
+  ui.selection(1, 5)
+  ui.edit('甲换词\n第二行戊', 3)
+  assert.equal(ui.cursor().start, 3)
+  result.resolve({ status: 'completed', result: { response: '第一问的回复' } })
+  await first
+  assert.equal(ui.value(), '甲换词\n第二行戊')
+  assert.equal(ui.commands.length, 1)
 })

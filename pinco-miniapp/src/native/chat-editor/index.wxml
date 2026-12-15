@@ -1,0 +1,8 @@
+<textarea wx:for="{{editors}}" wx:key="id" id="chat-composer" class="editor"
+  data-command-id="{{item.id}}" value="{{item.value}}"
+  placeholder="把你现在最卡的一件事发给学姐" maxlength="6000"
+  focus="{{item.focus}}" selection-start="{{item.start}}" selection-end="{{item.end}}"
+  cursor-spacing="24" adjust-keyboard-to="bottom" confirm-type="send"
+  disable-default-padding="{{true}}" show-confirm-bar="{{false}}"
+  bindinput="onInput" bindblur="onBlur" bindconfirm="onConfirm"
+  bindselectionchange="onSelection" bindkeyboardcompositionend="onCompositionEnd" />
