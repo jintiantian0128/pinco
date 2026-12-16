@@ -11,22 +11,27 @@ const transpile = (source) => ts.transpileModule(source, {
 const storeCode = transpile(src('./src/store/usePincoStore.ts'))
 const composerSource = ts.createSourceFile('conversation.tsx', src('./src/pages/conversation/index.tsx'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 const composerHandlers = new Map()
+const testedComposerHandlers = [
+  'handleSend', 'syncComposerFinalValue', 'updateDraft', 'mirrorDraft', 'syncDraftEditMode',
+  'switchComposerDraft', 'handleSelectAllDraft',
+]
 function findComposerHandlers(node) {
-  if (ts.isVariableDeclaration(node) && ['handleSend', 'syncComposerFinalValue', 'updateDraft', 'mirrorDraft'].includes(node.name.getText(composerSource))) {
+  if (ts.isVariableDeclaration(node) && testedComposerHandlers.includes(node.name.getText(composerSource))) {
     composerHandlers.set(node.name.getText(composerSource), node.getText(composerSource))
   }
   ts.forEachChild(node, findComposerHandlers)
 }
 findComposerHandlers(composerSource)
-const composerCode = transpile([...composerHandlers.values()].map((source) => `const ${source}`).join('\n') + '\nexports.handleSend = handleSend; exports.sync = syncComposerFinalValue; exports.updateDraft = updateDraft;')
+const composerCode = transpile([...composerHandlers.values()].map((source) => `const ${source}`).join('\n') + '\nObject.assign(exports, {handleSend, sync: syncComposerFinalValue, updateDraft, switchComposerDraft, handleSelectAllDraft})')
 const deferred = () => {
   let resolve
   const promise = new Promise((done) => { resolve = done })
   return { promise, resolve }
 }
 
-function harness({ bootstrap, reply, stored = new Map(), clock = Date } = {}) {
+function harness({ bootstrap, reply, request, stored = new Map(), clock = Date } = {}) {
   const chatCalls = []
+  const apiCalls = []
   const taro = {
     getStorageSync: (key) => stored.get(key),
     setStorageSync: (key, value) => stored.set(key, value),
@@ -51,6 +56,9 @@ function harness({ bootstrap, reply, stored = new Map(), clock = Date } = {}) {
       setApiSessionRecoveryHandler() {},
       getApiBaseUrl: () => 'fixture',
       apiRequest: async (path, method, data) => {
+        apiCalls.push({ path, method, data })
+        if (request) await request(path, method, data)
+        if (path === '/api/v1/account/messages/clear') return { messages: [] }
         if (!path.startsWith('/api/v1/chat/tasks')) return {}
         chatCalls.push({ path, method, data })
         return reply ? reply(path, method, data) : { status: 'completed', result: { response: '测试回复' } }
@@ -70,17 +78,21 @@ function harness({ bootstrap, reply, stored = new Map(), clock = Date } = {}) {
     await bootstrap?.promise
     store.setState({ userProfile: user })
   } })
-  return { ...store, chatCalls, stored }
+  return { ...store, chatCalls, apiCalls, stored }
 }
 
-function composer(store, initialValue) {
+function composer(store, initialValue = store.getState().composerDrafts[store.getState().conversationId]?.value || '') {
+  const editorConversationId = {current: store.getState().conversationId}
   const draftRef = { current: initialValue }, draftRevisionRef = { current: 0 }
   const editorCommandId = { current: 0 }, draftCaretRef = { current: { start: 0, end: 0 } }
+  const editingMessageIdRef = { current: store.getState().composerDrafts[editorConversationId.current]?.editingMessageId || null }
   const commands = []
   const exports = {}
   vm.runInNewContext(composerCode, {
     exports, usePincoStore: store, draftRef, draftRevisionRef, editorCommandId,
-    setDraft() {}, setEditorCommand: (command) => commands.push(command), draftCaretRef, editingMessageId: null,
+    editorConversationId, editingMessageIdRef, setEditingMessageId() {},
+    setDraft() {}, setEditorCommand: (command) => commands.push(command), draftCaretRef,
+    editAndResendMessage: (...args) => store.getState().editAndResendMessage(...args),
     sendMessage: (...args) => store.getState().sendMessage(...args),
   })
   return {
@@ -89,6 +101,14 @@ function composer(store, initialValue) {
     sync: (value, commandId = editorCommandId.current) => exports.sync({ detail: { value, commandId } }),
     edit: (value, cursor) => exports.sync({ detail: { value, cursor, commandId: editorCommandId.current } }, true),
     selection: (selectionStart, selectionEnd) => exports.sync({ detail: { selectionStart, selectionEnd, commandId: editorCommandId.current } }),
+    selectAll: exports.handleSelectAllDraft,
+    navigate: (sessionId) => {
+      if (!store.getState().flushComposerDrafts()) return false
+      if (sessionId) store.getState().switchToConversation(sessionId)
+      else store.getState().createNewConversation()
+      exports.switchComposerDraft()
+      return true
+    },
     commands, cursor: () => draftCaretRef.current, value: () => draftRef.current,
   }
 }
@@ -329,4 +349,104 @@ test('middle deletes, selection replacement, and multiline inserts keep the nati
   await first
   assert.equal(ui.value(), '甲换词\n第二行戊')
   assert.equal(ui.commands.length, 1)
+})
+
+test('draft-only sessions can be reopened, stay local, and restore the exact multiline text after a cold restart', async () => {
+  const h = harness()
+  const original = h.getState().conversationId
+  const ui = composer(h)
+  const text = '  第一行\n第二行📝 '
+  ui.edit(text, text.length)
+  ui.navigate()
+  assert.equal(ui.value(), '')
+  assert.equal(h.getState().composerDrafts[original].value, text)
+  assert.ok(!h.getState().conversationHistory.some((session) => session.id === original))
+  ui.edit('另一会话的草稿', 8)
+  const otherId = h.getState().conversationId
+  ui.navigate(original)
+  assert.equal(ui.value(), text)
+  ui.sync('过期的另一会话事件', 1)
+  assert.equal(ui.value(), text)
+  const reopened = harness({ stored: h.stored })
+  const nextUi = composer(reopened)
+  assert.equal(reopened.getState().conversationId, original)
+  assert.equal(nextUi.value(), text)
+  nextUi.navigate(otherId)
+  assert.equal(nextUi.value(), '另一会话的草稿')
+  await new Promise(setImmediate)
+  assert.equal(h.apiCalls.length + reopened.apiCalls.length, 0)
+})
+
+test('native selection gestures never rewrite the field; cut and paste update the local draft', () => {
+  const h = harness()
+  const ui = composer(h)
+  const id = h.getState().conversationId
+  ui.edit('选择这段，再粘贴', 4)
+  ui.selection(0, 4) // Native handles/copy do not edit text.
+  assert.equal(ui.commands.length, 0)
+  assert.equal(h.getState().composerDrafts[id].value, '选择这段，再粘贴')
+  ui.edit('，再粘贴', 0) // Native cut.
+  ui.edit('第一行\n第二行，再粘贴', 7) // Native paste at the caret.
+  assert.equal(ui.commands.length, 0)
+  ui.selectAll()
+  assert.equal(ui.commands.length, 1)
+  assert.equal(ui.commands[0].start, 0)
+  assert.equal(ui.commands[0].end, ui.value().length)
+  assert.equal(ui.commands[0].focus, true)
+  ui.edit('', 0) // Select-all then cut must not come back after reload.
+  assert.equal(h.getState().flushComposerDrafts(), true)
+  assert.equal(harness({ stored: h.stored }).getState().composerDrafts[id], undefined)
+  assert.equal(h.apiCalls.length, 0)
+})
+
+test('an accepted draft does not reappear; new typing during the reply is persisted separately', async () => {
+  const completion = deferred()
+  const h = harness({ reply: () => completion.promise })
+  const id = h.getState().conversationId
+  const ui = composer(h)
+  ui.edit('发出这条', 4)
+  h.getState().flushComposerDrafts()
+  const pending = ui.handleSend()
+  assert.equal(harness({ stored: h.stored }).getState().composerDrafts[id], undefined)
+  ui.edit('还没发的下一条', 7)
+  h.getState().flushComposerDrafts()
+  completion.resolve({ status: 'completed', result: { response: '已回应' } })
+  await pending
+  assert.equal(harness({ stored: h.stored }).getState().composerDrafts[id].value, '还没发的下一条')
+  assert.equal(h.chatCalls.length, 1)
+})
+
+test('local storage failure keeps the visible draft and postpones navigation until it can be saved', () => {
+  const stored = new Map()
+  const set = stored.set.bind(stored)
+  stored.set = (key, value) => {
+    if (key === 'pinco_composer_drafts_v1') throw new Error('Storage is full')
+    return set(key, value)
+  }
+  const h = harness({ stored })
+  const id = h.getState().conversationId
+  const ui = composer(h)
+  ui.edit('不能丢掉', 4)
+  assert.equal(ui.navigate(), false)
+  assert.equal(h.getState().conversationId, id)
+  assert.equal(ui.value(), '不能丢掉')
+  stored.set = set
+  assert.equal(ui.navigate(), true)
+  assert.equal(h.getState().composerDrafts[id].value, '不能丢掉')
+})
+
+test('discard a draft-only conversation locally, and clearing all history drops pending draft saves', async () => {
+  const h = harness()
+  const id = h.getState().conversationId
+  const ui = composer(h)
+  ui.edit('待删除草稿', 5)
+  ui.navigate()
+  h.getState().deleteConversation(id)
+  assert.equal(h.getState().composerDrafts[id], undefined)
+  assert.equal(h.apiCalls.length, 0)
+  ui.edit('另一个待删除的草稿', 8)
+  await h.getState().clearMessages()
+  assert.deepEqual(h.apiCalls.map(({ path }) => path), ['/api/v1/account/messages/clear'])
+  assert.equal(h.stored.has('pinco_composer_drafts_v1'), false)
+  assert.equal(Object.keys(h.getState().composerDrafts).length, 0)
 })

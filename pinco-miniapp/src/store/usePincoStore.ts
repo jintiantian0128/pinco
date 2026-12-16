@@ -67,6 +67,12 @@ interface ChatSubmitOptions {
   onAccepted?: () => void
 }
 
+interface ComposerDraft {
+  value: string
+  editingMessageId: string | null
+  updatedAt: number
+}
+
 type ChatPhase = 'idle' | 'preparing' | 'submitting' | 'queued' | 'running'
 
 interface PincoState {
@@ -140,6 +146,10 @@ interface PincoState {
   generateTasksFromTriage: (stage: TriageStage, role: string, time: string, materials: string[], anxiety: string) => TodayTask[]
   addTodayTasks: (tasks: TodayTask[]) => void
   conversationHistory: ConversationSession[]
+  composerDrafts: Record<string, ComposerDraft>
+  setComposerDraft: (sessionId: string, value: string, editingMessageId: string | null) => void
+  flushComposerDrafts: () => boolean
+  clearComposerDrafts: () => void
   createNewConversation: () => void
   switchToConversation: (sessionId: string) => void
   deleteConversation: (sessionId: string) => void
@@ -150,6 +160,7 @@ const STORAGE_KEY = 'pinco_messages_v2'
 const JOB_STORAGE_KEY = 'pinco_job_progress_v1'
 const TASKS_STORAGE_KEY = 'pinco_today_tasks_v1'
 const HISTORY_STORAGE_KEY = 'pinco_conversation_history_v1'
+const COMPOSER_DRAFTS_KEY = 'pinco_composer_drafts_v1'
 const CURRENT_CONVERSATION_ID_KEY = 'pinco_current_conversation_id_v1'
 const PENDING_CHAT_KEY = 'pinco_pending_chat_v1'
 
@@ -283,6 +294,25 @@ const readStoredHistory = (): ConversationSession[] => {
   return Array.isArray(saved) ? saved : []
 }
 
+const readComposerDrafts = (): Record<string, ComposerDraft> => {
+  const saved = readStoredMessages(COMPOSER_DRAFTS_KEY)
+  if (!Array.isArray(saved)) return {}
+  return Object.fromEntries(saved.flatMap((entry) => {
+    if (!Array.isArray(entry)) return []
+    const [id, draft] = entry
+    if (typeof id !== 'string' || !id || !draft || typeof draft.value !== 'string'
+      || !draft.value.length || draft.value.length > 6000 || !Number.isFinite(draft.updatedAt)) return []
+    return [[id, {
+      value: draft.value,
+      editingMessageId: typeof draft.editingMessageId === 'string' ? draft.editingMessageId : null,
+      updatedAt: draft.updatedAt,
+    }]]
+  }))
+}
+
+let composerDraftWrite: ReturnType<typeof setTimeout> | undefined
+let composerDraftsDirty = false
+
 const saveStoredHistory = (sessions: ConversationSession[]) => {
   Taro.setStorageSync(HISTORY_STORAGE_KEY, JSON.stringify(sessions.map((session) => ({
     ...session, messages: session.messages.filter((message) => !message.transient),
@@ -304,6 +334,21 @@ const syncConversation = (userId: string | undefined, session: ConversationSessi
     .catch((error) => console.warn('[Store] cloud conversation sync failed; local copy retained', error))
     .finally(() => { if (syncConversationQueue.get(key) === sync) syncConversationQueue.delete(key) })
   syncConversationQueue.set(key, sync)
+}
+
+const archiveCurrentConversation = (get: GetPincoState, set: SetPincoState) => {
+  const state = get()
+  const session = conversationSessionFrom(
+    state.conversationId, state.messages, state.conversationMeta.scenario, state.conversationMeta.title,
+  )
+  if (!session) return
+  const history = new Map([...readStoredHistory(), ...state.conversationHistory].map((item) => [item.id, item]))
+  history.delete(session.id)
+  const next = [session, ...history.values()].slice(0, 50)
+  set({ conversationHistory: next })
+  try { saveStoredHistory(next) }
+  catch (error) { console.error('[Store] save conversation history failed', error) }
+  syncConversation(state.userProfile?.user_id, session)
 }
 
 const beginChatRun = (get: GetPincoState, set: SetPincoState, conversationId: string, allowNavigation = true) => {
@@ -547,6 +592,43 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   supportDueFollowUps: [],
   supportFeedbackCheckInId: null,
   conversationHistory: [],
+  composerDrafts: readComposerDrafts(),
+
+  setComposerDraft: (sessionId, value, editingMessageId) => {
+    if (!sessionId) return
+    const drafts = get().composerDrafts
+    const previous = drafts[sessionId]
+    const bounded = value.length > 6000 ? value.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, '') : value
+    if (bounded ? previous?.value === bounded && previous.editingMessageId === editingMessageId : !previous) return
+    const next = { ...drafts }
+    if (bounded) next[sessionId] = { value: bounded, editingMessageId, updatedAt: Date.now() }
+    else delete next[sessionId]
+    composerDraftsDirty = true
+    set({ composerDrafts: next })
+    if (!composerDraftWrite) composerDraftWrite = setTimeout(() => get().flushComposerDrafts(), 300)
+  },
+
+  flushComposerDrafts: () => {
+    if (composerDraftWrite) clearTimeout(composerDraftWrite)
+    composerDraftWrite = undefined
+    if (!composerDraftsDirty) return true
+    try {
+      const entries = Object.entries(get().composerDrafts)
+      if (entries.length) Taro.setStorageSync(COMPOSER_DRAFTS_KEY, JSON.stringify(entries))
+      else Taro.removeStorageSync(COMPOSER_DRAFTS_KEY)
+      composerDraftsDirty = false
+      return true
+    } catch {
+      // Keep the in-memory draft editable if device storage is unavailable.
+      return false
+    }
+  },
+
+  clearComposerDrafts: () => {
+    composerDraftsDirty = true
+    set({ composerDrafts: {} })
+    get().flushComposerDrafts()
+  },
 
   loadMessages: () => {
     try {
@@ -587,6 +669,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
     try {
       await Promise.all([...syncConversationQueue].filter(([key]) => key.startsWith(`${userId}:`)).map(([, sync]) => sync))
       const result = await apiRequest<{ messages: MessageItem[] }>('/api/v1/account/messages/clear', 'POST', { user_id: userId })
+      get().clearComposerDrafts()
       const conversationId = setCurrentConversationId()
       set({ conversationId, messages: result.messages, conversationHistory: [], interviewState: null, pendingJobEvent: null })
       try {
@@ -1631,7 +1714,10 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       Taro.setStorageSync(HISTORY_STORAGE_KEY, JSON.stringify(merged))
     } catch (error) {
       console.warn('[Store] cloud conversation history unavailable; using local copy', error)
-      set({ conversationHistory: localSessions })
+      const currentId = get().conversationId
+      set({ conversationHistory: [...new Map([...readStoredHistory(), ...get().conversationHistory]
+        .filter((session) => session.id !== currentId).map((session) => [session.id, session])).values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 50) })
     }
   },
 
@@ -1640,27 +1726,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       Taro.showToast({ title: '当前操作还在处理，请稍候', icon: 'none' })
       return
     }
-    const currentMessages = get().messages
-    const currentMeta = get().conversationMeta
-    // Only save if there's actual conversation beyond welcome
-    if (currentMessages.some((message) => message.id !== 'welcome' && !message.transient)) {
-      const firstUserMsg = currentMessages.find((m) => m.role === 'user')
-      const title = firstUserMsg
-        ? firstUserMsg.content.slice(0, 20) + (firstUserMsg.content.length > 20 ? '...' : '')
-        : currentMeta.title
-      const session = conversationSessionFrom(get().conversationId, currentMessages, currentMeta.scenario, title)
-      if (session) {
-        const history = new Map([...readStoredHistory(), ...get().conversationHistory].map((item) => [item.id, item]))
-        const nextHistory = [session, ...[...history.values()].filter((item) => item.id !== session.id)].slice(0, 50)
-        set({ conversationHistory: nextHistory })
-        try {
-          saveStoredHistory(nextHistory)
-        } catch (e) {
-          console.error('[Store] save conversation history failed', e)
-        }
-        syncConversation(get().userProfile?.user_id, session)
-      }
-    }
+    archiveCurrentConversation(get, set)
     // Reset current conversation
     set({
       conversationId: setCurrentConversationId(),
@@ -1689,24 +1755,29 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       return
     }
     const session = get().conversationHistory.find((s) => s.id === sessionId)
-    if (!session) {
+      || readStoredHistory().find((s) => s.id === sessionId)
+    if (!session && !get().composerDrafts[sessionId]?.value) {
       Taro.showToast({ title: '会话不存在', icon: 'none' })
       return
     }
     // Save current conversation to history first
-    get().createNewConversation()
+    archiveCurrentConversation(get, set)
+    const messages = session?.messages || [welcomeMessage]
     // Load the selected session
     set({
-      conversationId: setCurrentConversationId(session.id),
-      messages: session.messages,
+      conversationId: setCurrentConversationId(sessionId),
+      messages,
       conversationMeta: {
-        title: session.title,
-        subtitle: '继续和学姐往下聊',
-        scenario: session.scenario,
+        title: session?.title || '专属会话',
+        subtitle: session ? '继续和学姐往下聊' : '把问题交给学姐一起拆',
+        scenario: session?.scenario || 'general',
       },
+      interviewState: null,
+      pendingJobEvent: null,
+      jobSearchResults: [],
     })
     try {
-      Taro.setStorageSync(STORAGE_KEY, JSON.stringify(session.messages.filter((message) => !message.transient)))
+      Taro.setStorageSync(STORAGE_KEY, JSON.stringify(messages.filter((message) => !message.transient)))
     } catch (e) {
       console.error('[Store] switch conversation failed', e)
     }
@@ -1714,6 +1785,11 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   },
 
   deleteConversation: (sessionId) => {
+    const isDraftOnly = !get().conversationHistory.some((session) => session.id === sessionId)
+      && !readStoredHistory().some((session) => session.id === sessionId)
+    get().setComposerDraft(sessionId, '', null)
+    get().flushComposerDrafts()
+    if (isDraftOnly) return
     const userId = get().userProfile?.user_id
     const key = `${userId}:${sessionId}`
     if (userId) blockedConversationSync.add(key)

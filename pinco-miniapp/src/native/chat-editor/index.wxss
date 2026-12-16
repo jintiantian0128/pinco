@@ -9,4 +9,8 @@
   box-sizing: border-box;
   font-size: 28rpx;
   line-height: 1.5;
+  /* Leave long-press, selection handles and clipboard edits to the OS. */
+  -webkit-touch-callout: default;
+  -webkit-user-select: text;
+  user-select: text;
 }

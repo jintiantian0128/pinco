@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Image, ScrollView, Text, Textarea, View } from '@tarojs/components'
-import Taro, { useDidHide, useDidShow, useLoad, useShareAppMessage } from '@tarojs/taro'
+import Taro, { useDidHide, useDidShow, useLoad, useShareAppMessage, useUnload } from '@tarojs/taro'
 import classnames from 'classnames'
 import styles from './index.module.scss'
 import { usePincoStore } from '@/store/usePincoStore'
@@ -131,17 +131,24 @@ function formatTime(ts: number) {
 
 const ConversationPage: React.FC = () => {
   usePageAnalytics('conversation')
-  const [draft, setDraft] = useState('')
-  const draftRef = useRef('')
+  const conversationId = usePincoStore((state) => state.conversationId)
+  const composerDrafts = usePincoStore((state) => state.composerDrafts)
+  const initialDraft = composerDrafts[conversationId]
+  const editorConversationId = useRef(conversationId)
+  const [draft, setDraft] = useState(initialDraft?.value || '')
+  const draftRef = useRef(draft)
   const draftRevisionRef = useRef(0)
-  const draftCaretRef = useRef({ start: 0, end: 0 })
-  const editorCommandId = useRef(0)
-  const [editorCommand, setEditorCommand] = useState<EditorCommand>({ id: 0, value: '', focus: false, start: -1, end: -1 })
+  const draftCaretRef = useRef({ start: draft.length, end: draft.length })
+  const [editingMessageId, setEditingMessageId] = useState(initialDraft?.editingMessageId || null)
+  const editingMessageIdRef = useRef(editingMessageId)
+  const editorCommandId = useRef(1)
+  const [editorCommand, setEditorCommand] = useState<EditorCommand>(() => ({ id: 1, value: draft, focus: false, start: -1, end: -1 }))
   const mirrorDraft = (value: string) => {
     if (value === draftRef.current) return value
     draftRevisionRef.current += 1
     draftRef.current = value
     setDraft(value)
+    usePincoStore.getState().setComposerDraft(editorConversationId.current, value, editingMessageIdRef.current)
     return value
   }
   const updateDraft = (next: string, focus = false, range?: EditorRange) => {
@@ -153,8 +160,6 @@ const ConversationPage: React.FC = () => {
     return value
   }
   const [shareLinkBusy, setShareLinkBusy] = useState(false)
-  const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
-  const conversationDraftsRef = useRef(new Map<string, { value: string; editingMessageId: string | null }>())
   const [isRecording, setIsRecording] = useState(false)
   const [recordHint, setRecordHint] = useState('')
   const [showInterviewInput, setShowInterviewInput] = useState(false)
@@ -198,6 +203,17 @@ const ConversationPage: React.FC = () => {
   const switchToConversation = usePincoStore((state) => state.switchToConversation)
   const deleteConversation = usePincoStore((state) => state.deleteConversation)
   const loadConversationHistory = usePincoStore((state) => state.loadConversationHistory)
+  const historyRows = useMemo(() => {
+    const knownSessions = new Set(conversationHistory.map((session) => session.id))
+    return [
+      ...conversationHistory.map((session) => ({ id: session.id, session, draft: composerDrafts[session.id] })),
+      ...Object.entries(composerDrafts)
+        .filter(([id]) => !knownSessions.has(id))
+        .map(([id, localDraft]) => ({ id, session: null, draft: localDraft })),
+    ].filter((row) => row.id !== conversationId)
+      .sort((a, b) => Math.max(b.session?.updatedAt || 0, b.draft?.updatedAt || 0)
+        - Math.max(a.session?.updatedAt || 0, a.draft?.updatedAt || 0))
+  }, [composerDrafts, conversationHistory, conversationId])
   const supportFeedbackCheckInId = usePincoStore((state) => state.supportFeedbackCheckInId)
   const submitSupportFeedback = usePincoStore((state) => state.submitSupportFeedback)
   const scrollRef = useRef<any>(null)
@@ -218,29 +234,66 @@ const ConversationPage: React.FC = () => {
     })
   })
 
-  const switchComposerDraft = (previousId: string) => {
-    const currentId = usePincoStore.getState().conversationId
-    if (previousId === currentId) return
-    conversationDraftsRef.current.set(previousId, { value: draftRef.current, editingMessageId })
-    const restored = conversationDraftsRef.current.get(currentId)
+  const switchComposerDraft = () => {
+    const state = usePincoStore.getState()
+    if (editorConversationId.current === state.conversationId) return
+    const restored = state.composerDrafts[state.conversationId]
+    const restoredEditId = restored?.editingMessageId && state.messages.some((item) =>
+      item.role === 'user' && item.id === restored.editingMessageId) ? restored.editingMessageId : null
+    editorConversationId.current = state.conversationId
+    editingMessageIdRef.current = restoredEditId
+    setEditingMessageId(restoredEditId)
     updateDraft(restored?.value || '')
     draftRevisionRef.current += 1 // Invalidate any acknowledgement for the previous input field.
-    setEditingMessageId(restored?.editingMessageId || null)
+  }
+
+  useEffect(() => { switchComposerDraft() }, [conversationId])
+  useUnload(() => { usePincoStore.getState().flushComposerDrafts() })
+
+  const syncDraftEditMode = (messageId: string | null) => {
+    editingMessageIdRef.current = messageId
+    setEditingMessageId(messageId)
+    usePincoStore.getState().setComposerDraft(editorConversationId.current, draftRef.current, messageId)
+  }
+
+  const flushDraftBeforeNavigation = () => {
+    if (usePincoStore.getState().flushComposerDrafts()) return true
+    Taro.showToast({ title: '本机草稿保存失败，请复制内容后重试', icon: 'none' })
+    return false
   }
 
   const handleCreateNewConversation = () => {
-    const previousId = usePincoStore.getState().conversationId
+    if (!flushDraftBeforeNavigation()) return
     setConversationScrollKey((current) => current + 1)
     setShowEvidenceBuilder(false)
     createNewConversation()
-    switchComposerDraft(previousId)
+    switchComposerDraft()
   }
 
   const handleSwitchConversation = (sessionId: string) => {
-    const previousId = usePincoStore.getState().conversationId
+    if (!flushDraftBeforeNavigation()) return
     setConversationScrollKey((current) => current + 1)
     switchToConversation(sessionId)
-    switchComposerDraft(previousId)
+    switchComposerDraft()
+    setShowHistory(false)
+  }
+
+  const handleDeleteConversation = async (sessionId: string) => {
+    if (usePincoStore.getState().composerDrafts[sessionId]) {
+      const answer = await Taro.showModal({
+        title: '删除对话和草稿？', content: '这条会话里的未发送草稿也会被删除。', confirmText: '删除',
+      })
+      if (!answer.confirm) return
+    }
+    deleteConversation(sessionId)
+  }
+
+  const appendToArchivedDraft = (sessionId: string, text: string, separator: string) => {
+    const state = usePincoStore.getState()
+    const original = state.composerDrafts[sessionId]
+    if (!original && !state.conversationHistory.some((session) => session.id === sessionId)) return false
+    state.setComposerDraft(sessionId, [original?.value, text].filter(Boolean).join(separator), original?.editingMessageId || null)
+    return state.flushComposerDrafts()
   }
 
   const startConversationalJobSearch = (query = '') => {
@@ -414,10 +467,19 @@ const ConversationPage: React.FC = () => {
     })
   }
 
-  const handleEditUserMessage = (message: MessageItem) => {
+  const handleEditUserMessage = async (message: MessageItem) => {
+    if (draftRef.current.trim() && editingMessageIdRef.current !== message.id) {
+      const origin = editorConversationId.current
+      const revision = draftRevisionRef.current
+      const answer = await Taro.showModal({
+        title: '替换当前草稿？', content: '编辑旧消息会替换输入框里尚未发送的文字。', confirmText: '替换草稿',
+      })
+      if (!answer.confirm || origin !== editorConversationId.current || revision !== draftRevisionRef.current) return
+    }
     trackProductEvent('chat.message.edit_started', userProfile?.user_id)
+    editingMessageIdRef.current = message.id
     updateDraft(message.content, true)
-    setEditingMessageId(message.id)
+    syncDraftEditMode(message.id)
     setMessageActionTarget(null)
   }
 
@@ -533,7 +595,7 @@ const ConversationPage: React.FC = () => {
   }
 
   const syncComposerFinalValue = ({ detail }: EditorEvent, editing = false) => {
-    if (detail.commandId !== editorCommandId.current) return
+    if (detail.commandId !== editorCommandId.current || editorConversationId.current !== usePincoStore.getState().conversationId) return
     if (typeof detail.value === 'string') mirrorDraft(detail.value)
     const { cursor, selectionStart, selectionEnd } = detail
     if (typeof selectionStart === 'number' && selectionStart >= 0 && typeof selectionEnd === 'number' && selectionEnd >= selectionStart) {
@@ -553,16 +615,18 @@ const ConversationPage: React.FC = () => {
     }
     const { isSending: busy, conversationId } = usePincoStore.getState()
     const value = draftRef.current
-    if (busy || !value.trim()) return
+    if (busy || !value.trim() || conversationId !== editorConversationId.current) return
     const revision = draftRevisionRef.current
+    const target = editingMessageIdRef.current
     const onAccepted = () => {
-      if (usePincoStore.getState().conversationId !== conversationId) return
-      if (editingMessageId) setEditingMessageId((current) => current === editingMessageId ? null : current)
+      if (usePincoStore.getState().conversationId !== conversationId || editingMessageIdRef.current !== target) return
+      if (target) syncDraftEditMode(null)
       // A delayed bootstrap must not clear new typing or an IME commit.
       if (draftRevisionRef.current !== revision) return
       updateDraft('')
+      usePincoStore.getState().flushComposerDrafts()
     }
-    if (editingMessageId) await editAndResendMessage(editingMessageId, value, onAccepted)
+    if (target) await editAndResendMessage(target, value, onAccepted)
     else await sendMessage(value, 'text', undefined, { onAccepted })
   }
 
@@ -815,11 +879,7 @@ const ConversationPage: React.FC = () => {
         // 先让用户审阅识别结果，再由用户主动点击发送。图片内容不会在
         // 未确认时自动进入外部模型请求。
         if (usePincoStore.getState().conversationId !== originConversationId) {
-          const original = conversationDraftsRef.current.get(originConversationId)
-          if (original) {
-            conversationDraftsRef.current.set(originConversationId, {
-              ...original, value: [original.value, extractedText].filter(Boolean).join('\n\n').slice(0, 6000),
-            })
+          if (appendToArchivedDraft(originConversationId, extractedText, '\n\n')) {
             Taro.showToast({ title: '图片文字已填回原会话草稿', icon: 'none' })
           }
           return
@@ -916,6 +976,7 @@ const ConversationPage: React.FC = () => {
   })
 
   useDidHide(() => {
+    usePincoStore.getState().flushComposerDrafts()
     // Tab 页切换只会触发 hide，不会卸载组件。若不在这里停止，录音会在
     // 学社/专家/我的页面后台继续，用户回到会话后就会看到一个失联的录音态。
     recordLifecycleActiveRef.current = false
@@ -1056,12 +1117,8 @@ const ConversationPage: React.FC = () => {
       try {
         const data = await apiUploadFile<any>('/api/v1/voice/upload', res.tempFilePath, `voice_${Date.now()}.mp3`, { type: 'voice' })
         if (usePincoStore.getState().conversationId !== originConversationId) {
-          const original = conversationDraftsRef.current.get(originConversationId)
           const transcript = String(data.text || '').trim()
-          if (original && captureTarget === 'composer' && transcript) {
-            conversationDraftsRef.current.set(originConversationId, {
-              ...original, value: [original.value, transcript].filter(Boolean).join('\n').slice(0, 6000),
-            })
+          if (captureTarget === 'composer' && transcript && appendToArchivedDraft(originConversationId, transcript, '\n')) {
             Taro.showToast({ title: '语音文字已填回原会话草稿', icon: 'none' })
           }
           return
@@ -1417,14 +1474,14 @@ const ConversationPage: React.FC = () => {
 
         {/* 对话操作栏 */}
         <View className={styles.actionBar}>
-          <View className={styles.actionBarButton} onClick={handleCreateNewConversation}>
+          <View id='chat-new' className={styles.actionBarButton} onClick={handleCreateNewConversation}>
             <Text className={styles.actionBarIcon}>+</Text>
             <Text className={styles.actionBarLabel}>新建</Text>
           </View>
           <View className={styles.actionBarDivider} />
-          <View className={styles.actionBarButton} onClick={() => setShowHistory(true)}>
+          <View id='chat-history' className={styles.actionBarButton} onClick={() => setShowHistory(true)}>
             <Text className={styles.actionBarIcon}>📜</Text>
-            <Text className={styles.actionBarLabel}>历史 {conversationHistory.length > 0 ? `(${conversationHistory.length})` : ''}</Text>
+            <Text className={styles.actionBarLabel}>历史 {historyRows.length > 0 ? `(${historyRows.length})` : ''}</Text>
           </View>
           <Button className={classnames(styles.actionBarButton, styles.shareActionButton)} openType="share">
             <Text className={styles.actionBarIcon}>↗</Text>
@@ -1944,29 +2001,30 @@ const ConversationPage: React.FC = () => {
                 <Text>✕</Text>
               </View>
             </View>
-            {conversationHistory.length === 0 ? (
+            {historyRows.length === 0 ? (
               <View className={styles.historyEmpty}>
                 <Text>还没有历史对话</Text>
               </View>
             ) : (
               <View className={styles.historyList}>
-                {conversationHistory.map((session) => (
-                  <View key={session.id} className={styles.historyItem}>
+                {historyRows.map(({ id, session, draft: localDraft }) => (
+                  <View key={id} className={styles.historyItem}>
                     <View
+                      id={`chat-history-row-${id}`}
                       className={styles.historyItemMain}
-                      onClick={() => {
-                        handleSwitchConversation(session.id)
-                        setShowHistory(false)
-                      }}
+                      onClick={() => handleSwitchConversation(id)}
                     >
-                      <Text className={styles.historyItemTitle}>{session.title}</Text>
+                      <Text className={styles.historyItemTitle}>{session?.title || '未发送的会话'}</Text>
                       <Text className={styles.historyItemMeta}>
-                        {session.recovered ? '云端恢复记录 · 旧版未按会话分组，内容可能合并' : `${session.messages.length} 条消息 · ${new Date(session.updatedAt).toLocaleDateString('zh-CN')}`}
+                        {localDraft && '有草稿 · '}
+                        {session?.recovered ? '云端恢复记录 · 旧版未按会话分组，内容可能合并' : session
+                          ? `${session.messages.length} 条消息 · ${new Date(session.updatedAt).toLocaleDateString('zh-CN')}`
+                          : '仅保存在本机'}
                       </Text>
                     </View>
                     <View
                       className={styles.historyItemDelete}
-                      onClick={() => deleteConversation(session.id)}
+                      onClick={() => handleDeleteConversation(id)}
                     >
                       <Text>🗑</Text>
                     </View>
@@ -1981,6 +2039,15 @@ const ConversationPage: React.FC = () => {
       {showActionMenu && (
         <View className={styles.actionMenuOverlay} onClick={() => setShowActionMenu(false)}>
           <View className={styles.actionMenu}>
+            {draft.length > 0 && (
+              <>
+                <View id='chat-select-all' className={styles.actionMenuItem} onClick={() => { setShowActionMenu(false); handleSelectAllDraft() }}>
+                  <Text className={styles.actionMenuIcon}>☷</Text>
+                  <Text className={styles.actionMenuText}>全选输入内容</Text>
+                </View>
+                <View className={styles.actionMenuDivider} />
+              </>
+            )}
             <View className={styles.actionMenuItem} onClick={() => { setShowActionMenu(false); openEvidenceBuilder(true, 'attachment_menu'); }}>
               <Text className={styles.actionMenuIcon}>✦</Text>
               <Text className={styles.actionMenuText}>口述经历 / 帮我找方向</Text>
@@ -2114,13 +2181,13 @@ const ConversationPage: React.FC = () => {
         {editingMessageId && (
           <View className={styles.draftTools}>
             <Text className={styles.draftCount}>正在编辑上一条消息</Text>
-            <View className={styles.selectAllButton} onClick={() => { setEditingMessageId(null); updateDraft('') }}><Text>取消编辑</Text></View>
+            <View className={styles.selectAllButton} onClick={() => { editingMessageIdRef.current = null; updateDraft(''); syncDraftEditMode(null) }}><Text>取消编辑</Text></View>
             <View className={styles.selectAllButton} onClick={handleSelectAllDraft}><Text>全选输入内容</Text></View>
             <Text className={styles.draftCount}>{draft.length}/6000</Text>
           </View>
         )}
         <View className={styles.inputWrap}>
-          <View className={styles.attachButton} onClick={() => setShowActionMenu(true)}>
+          <View id='chat-tools' className={styles.attachButton} onClick={() => setShowActionMenu(true)}>
             <Text>+</Text>
           </View>
           <View className={styles.textarea}>
@@ -2128,7 +2195,7 @@ const ConversationPage: React.FC = () => {
               id='chat-editor-host'
               command={editorCommand}
               onDraftedit={(event) => syncComposerFinalValue(event, true)}
-              onDraftfinal={(event) => syncComposerFinalValue(event)}
+              onDraftfinal={(event) => { syncComposerFinalValue(event); usePincoStore.getState().flushComposerDrafts() }}
               onDraftselection={(event) => syncComposerFinalValue(event)}
               onDraftconfirm={(event) => handleSend(event)}
             />
