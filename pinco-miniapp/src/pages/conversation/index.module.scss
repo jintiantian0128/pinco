@@ -948,51 +948,6 @@
 .textSelectionCancel { background: #F3F4F6; color: $color-text-secondary; }
 .textSelectionCopy { background: #111827; color: #FFFFFF; font-weight: $font-weight-semibold; }
 
-.draftEditorHeader,
-.draftEditorActions,
-.draftRangeRow {
-  display: flex;
-  align-items: center;
-  gap: 14rpx;
-}
-
-.draftEditorHeader { justify-content: space-between; }
-.draftEditorActions { margin-top: 20rpx; }
-.draftEditorActions .draftInlineButton { flex: 1; }
-
-.draftInlineButton,
-.draftToolsEntry {
-  @include button-reset;
-  margin: 0;
-  padding: 10rpx 18rpx;
-  border-radius: 14rpx;
-  background: #F1ECFC;
-  color: #512DA8;
-  font-size: 24rpx;
-  line-height: 1.45;
-  white-space: nowrap;
-}
-
-.draftInlineButton[disabled] { background: #F4F4F6; color: #777284; }
-.draftRangeRow { margin-top: 10rpx; }
-.draftRangeLabel { font-size: 22rpx; color: $color-text-secondary; }
-.draftRangeSlider { flex: 1; min-width: 0; margin: 0 8rpx; }
-
-.draftEditorPreview {
-  height: 170rpx;
-  box-sizing: border-box;
-  padding: 14rpx;
-  border-radius: 16rpx;
-  background: #F8F6FC;
-  font-size: 27rpx;
-  line-height: 1.7;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.draftEditorHighlight { background: #D9C6FF; color: #352064; }
-.draftEditorCaret { color: #6740C9; font-weight: bold; }
-
 /* ---- 消息长按菜单 ---- */
 .messageMenuOverlay {
   position: fixed;
@@ -1382,12 +1337,9 @@
 .draftTools {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 12rpx;
-  margin: 0 0 6rpx;
+  justify-content: space-between;
+  margin: 0 10rpx 8rpx 80rpx;
 }
-
-.draftToolsEntry { padding: 4rpx 14rpx; font-size: 23rpx; }
 
 .selectAllButton {
   padding: 7rpx 14rpx;
@@ -1647,7 +1599,7 @@
 .privacyOverlay {
   position: fixed;
   inset: 0;
-  z-index: 360;
+  z-index: 300;
   display: flex;
   align-items: center;
   justify-content: center;

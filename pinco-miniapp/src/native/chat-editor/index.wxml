@@ -1,3 +1,4 @@
+<!-- Keep this surface gesture-free: WeChat/OS owns long-press selection and the clipboard menu. -->
 <textarea wx:for="{{editors}}" wx:key="id" id="chat-composer" class="editor"
   data-command-id="{{item.id}}" value="{{item.value}}"
   placeholder="把你现在最卡的一件事发给学姐" maxlength="6000"
