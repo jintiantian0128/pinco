@@ -29,8 +29,6 @@ import { buildConversationTitle } from '@/utils/format'
 import { getBootstrapPayload } from '@/utils/session'
 import { getMiniappRuntimeInfo } from '@/utils/wechat'
 import {
-  getApiBaseUrl,
-  getApiSessionHeaders,
   apiRequest,
   apiUploadFile,
   setApiSessionRecoveryHandler,
@@ -62,6 +60,21 @@ interface ConversationMeta {
   scenario: ConversationScenario
 }
 
+interface ChatSubmitOptions {
+  replaceFromMessageId?: string
+  retryUserMessageId?: string
+  requestId?: string
+  onAccepted?: () => void
+}
+
+interface ComposerDraft {
+  value: string
+  editingMessageId: string | null
+  updatedAt: number
+}
+
+type ChatPhase = 'idle' | 'preparing' | 'submitting' | 'queued' | 'running'
+
 interface PincoState {
   userProfile: UserProfile | null
   wechatReady: boolean
@@ -73,6 +86,9 @@ interface PincoState {
   notifications: PincoNotification[]
   serviceTimeline: ServiceTimelineItem[]
   conversationMeta: ConversationMeta
+  conversationId: string
+  chatConversationId: string | null
+  chatPhase: ChatPhase
   serviceHealth: ServiceHealth
   isSending: boolean
   isStreaming: boolean
@@ -96,8 +112,8 @@ interface PincoState {
   recoverPendingChat: () => Promise<void>
   setLaunchScene: (scene: string) => void
   openConversation: (scenario?: ConversationScenario, subtitle?: string) => void
-  sendMessage: (content: string, type?: MessageItem['type'], media?: Pick<MessageItem, 'mediaUrl' | 'fileName' | 'duration'>, options?: { replaceFromMessageId?: string; requestId?: string }) => Promise<void>
-  editAndResendMessage: (messageId: string, content: string) => Promise<void>
+  sendMessage: (content: string, type?: MessageItem['type'], media?: Pick<MessageItem, 'mediaUrl' | 'fileName' | 'duration'>, options?: ChatSubmitOptions) => Promise<void>
+  editAndResendMessage: (messageId: string, content: string, onAccepted?: () => void) => Promise<void>
   regenerateMessage: (messageId: string) => Promise<void>
   seedConversation: (scenario: ConversationScenario, prompt: string, subtitle?: string) => Promise<void>
   startInterview: (
@@ -130,6 +146,10 @@ interface PincoState {
   generateTasksFromTriage: (stage: TriageStage, role: string, time: string, materials: string[], anxiety: string) => TodayTask[]
   addTodayTasks: (tasks: TodayTask[]) => void
   conversationHistory: ConversationSession[]
+  composerDrafts: Record<string, ComposerDraft>
+  setComposerDraft: (sessionId: string, value: string, editingMessageId: string | null) => void
+  flushComposerDrafts: () => boolean
+  clearComposerDrafts: () => void
   createNewConversation: () => void
   switchToConversation: (sessionId: string) => void
   deleteConversation: (sessionId: string) => void
@@ -140,12 +160,14 @@ const STORAGE_KEY = 'pinco_messages_v2'
 const JOB_STORAGE_KEY = 'pinco_job_progress_v1'
 const TASKS_STORAGE_KEY = 'pinco_today_tasks_v1'
 const HISTORY_STORAGE_KEY = 'pinco_conversation_history_v1'
+const COMPOSER_DRAFTS_KEY = 'pinco_composer_drafts_v1'
 const CURRENT_CONVERSATION_ID_KEY = 'pinco_current_conversation_id_v1'
 const PENDING_CHAT_KEY = 'pinco_pending_chat_v1'
 
 interface PendingChatRecord {
   requestId: string
   userMessageId: string
+  conversationId?: string // Older app versions did not persist the session ID.
   scenario: ConversationScenario
   replaceFromMessageId?: string
   interviewMode?: boolean
@@ -155,8 +177,10 @@ interface PendingChatRecord {
   startedAt: number
 }
 
-let chatRecoveryPromise: Promise<void> | null = null
-const recoveredChatRequestIds = new Set<string>()
+type ChatRun = { conversationId: string; allowNavigation: boolean }
+type GetPincoState = () => PincoState
+type SetPincoState = (patch: Partial<PincoState>) => void
+let activeChatRun: ChatRun | null = null
 
 const readPendingChat = (): PendingChatRecord | null => {
   try {
@@ -170,11 +194,12 @@ const readPendingChat = (): PendingChatRecord | null => {
   return null
 }
 
-const writePendingChat = (record: PendingChatRecord | null) => {
+const writePendingChat = (record: PendingChatRecord | null, required = false) => {
   try {
     if (record) Taro.setStorageSync(PENDING_CHAT_KEY, JSON.stringify(record))
     else Taro.removeStorageSync(PENDING_CHAT_KEY)
   } catch (error) {
+    if (required) throw error
     console.warn('[Store] save pending chat recovery record failed', error)
   }
 }
@@ -257,11 +282,202 @@ const mergeMessages = (local: MessageItem[], remote: MessageItem[]): MessageItem
     .slice(-200)
 }
 
-const extractApiErrorMessage = (data: any): string => {
-  const detail = data?.detail
-  if (!detail) return ''
-  if (typeof detail === 'string') return detail
-  return detail.message || detail.code || JSON.stringify(detail)
+const readStoredMessages = (key: string): unknown => {
+  try {
+    const saved = Taro.getStorageSync(key)
+    return typeof saved === 'string' ? JSON.parse(saved) : saved
+  } catch { return undefined }
+}
+
+const readStoredHistory = (): ConversationSession[] => {
+  const saved = readStoredMessages(HISTORY_STORAGE_KEY)
+  return Array.isArray(saved) ? saved : []
+}
+
+const readComposerDrafts = (): Record<string, ComposerDraft> => {
+  const saved = readStoredMessages(COMPOSER_DRAFTS_KEY)
+  if (!Array.isArray(saved)) return {}
+  return Object.fromEntries(saved.flatMap((entry) => {
+    if (!Array.isArray(entry)) return []
+    const [id, draft] = entry
+    if (typeof id !== 'string' || !id || !draft || typeof draft.value !== 'string'
+      || !draft.value.length || draft.value.length > 6000 || !Number.isFinite(draft.updatedAt)) return []
+    return [[id, {
+      value: draft.value,
+      editingMessageId: typeof draft.editingMessageId === 'string' ? draft.editingMessageId : null,
+      updatedAt: draft.updatedAt,
+    }]]
+  }))
+}
+
+let composerDraftWrite: ReturnType<typeof setTimeout> | undefined
+let composerDraftsDirty = false
+
+const saveStoredHistory = (sessions: ConversationSession[]) => {
+  Taro.setStorageSync(HISTORY_STORAGE_KEY, JSON.stringify(sessions.map((session) => ({
+    ...session, messages: session.messages.filter((message) => !message.transient),
+  }))))
+}
+
+const syncConversationQueue = new Map<string, Promise<void>>()
+const blockedConversationSync = new Set<string>()
+const accountsClearingConversations = new Set<string>()
+const syncConversation = (userId: string | undefined, session: ConversationSession) => {
+  if (!userId) return
+  const key = `${userId}:${session.id}`
+  const blocked = () => blockedConversationSync.has(key) || accountsClearingConversations.has(userId)
+  if (blocked()) return
+  // Do not let a slower, older snapshot overwrite a newer reply on the server.
+  const previous = syncConversationQueue.get(key) || Promise.resolve()
+  const sync = previous.then(() => blocked() ? undefined : apiRequest('/api/v1/conversations/sync', 'POST', { user_id: userId, session }))
+    .then(() => undefined)
+    .catch((error) => console.warn('[Store] cloud conversation sync failed; local copy retained', error))
+    .finally(() => { if (syncConversationQueue.get(key) === sync) syncConversationQueue.delete(key) })
+  syncConversationQueue.set(key, sync)
+}
+
+const archiveCurrentConversation = (get: GetPincoState, set: SetPincoState) => {
+  const state = get()
+  const session = conversationSessionFrom(
+    state.conversationId, state.messages, state.conversationMeta.scenario, state.conversationMeta.title,
+  )
+  if (!session) return
+  const history = new Map([...readStoredHistory(), ...state.conversationHistory].map((item) => [item.id, item]))
+  history.delete(session.id)
+  const next = [session, ...history.values()].slice(0, 50)
+  set({ conversationHistory: next })
+  try { saveStoredHistory(next) }
+  catch (error) { console.error('[Store] save conversation history failed', error) }
+  syncConversation(state.userProfile?.user_id, session)
+}
+
+const beginChatRun = (get: GetPincoState, set: SetPincoState, conversationId: string, allowNavigation = true) => {
+  if (activeChatRun || get().isSending) return null
+  const run = { conversationId, allowNavigation }
+  activeChatRun = run
+  set({ isSending: true, isStreaming: true, streamingContent: '', chatConversationId: conversationId, chatPhase: 'preparing' })
+  return run
+}
+
+const finishChatRun = (set: SetPincoState, run: ChatRun) => {
+  if (activeChatRun !== run) return
+  activeChatRun = null
+  set({ isSending: false, isStreaming: false, streamingContent: '', chatConversationId: null, chatPhase: 'idle' })
+}
+
+const getTurnMessages = (state: PincoState, conversationId: string) => {
+  if (state.conversationId === conversationId) return state.messages
+  return (state.conversationHistory.find((item) => item.id === conversationId)
+    || readStoredHistory().find((item) => item.id === conversationId))?.messages || []
+}
+
+const writeChatReply = (get: GetPincoState, set: SetPincoState, turn: PendingChatRecord, reply: MessageItem) => {
+  const conversationId = turn.conversationId
+  if (!conversationId) return false
+  const state = get()
+  const messages = getTurnMessages(state, conversationId).filter((item) => item.id !== reply.id)
+  const index = messages.findIndex((item) => item.id === turn.userMessageId)
+  if (index < 0) return false // The original conversation was deleted, not moved.
+  messages.splice(index + 1, 0, reply)
+  if (conversationId === state.conversationId) {
+    set({ messages })
+    get().saveMessages()
+  } else {
+    const previous = state.conversationHistory.find((item) => item.id === conversationId)
+      || readStoredHistory().find((item) => item.id === conversationId)
+    if (!previous) return false
+    const session = { ...previous, messages, updatedAt: Date.now() }
+    const history = new Map([...readStoredHistory(), ...state.conversationHistory].map((item) => [item.id, item]))
+    const next = [session, ...[...history.values()].filter((item) => item.id !== session.id)].slice(0, 50)
+    if (!reply.transient) saveStoredHistory(next)
+    set({ conversationHistory: next })
+    if (!reply.transient) syncConversation(state.userProfile?.user_id, session)
+  }
+  return true
+}
+
+const pollChatReply = async (get: GetPincoState, set: SetPincoState, turn: PendingChatRecord, messages: MessageItem[], onReceipt: () => void) => {
+  const userId = get().userProfile?.user_id
+  if (!userId) throw new Error('SESSION_REQUIRED: 尚未连接会话服务')
+  const payload = {
+    user_id: userId,
+    scenario: turn.scenario,
+    request_id: turn.requestId,
+    replace_from_message_id: turn.replaceFromMessageId,
+    ...(turn.interviewMode ? { interview_mode: true, interview_round: turn.interviewRound, interview_position: turn.interviewPosition } : {}),
+    messages: messages.filter((item) => !item.transient && (item.role === 'user' || item.role === 'assistant'))
+      .map(({ id, role, content }) => ({ id, role, content })),
+  }
+  const taskStartedAt = Date.now()
+  const taskPath = (id: string) => `/api/v1/chat/tasks/${encodeURIComponent(id)}?user_id=${encodeURIComponent(userId)}`
+  set({ chatPhase: turn.taskId ? 'queued' : 'submitting' })
+  let taskState = turn.taskId
+    ? await requestChatTaskState(taskPath(turn.taskId), 'GET', undefined, taskStartedAt)
+    : await requestChatTaskState('/api/v1/chat/tasks', 'POST', payload, taskStartedAt)
+  if (taskState?.task_id) {
+    onReceipt()
+    if (taskState.task_id !== turn.taskId) writePendingChat({ ...turn, taskId: String(taskState.task_id) })
+  }
+  while (taskState?.status === 'queued' || taskState?.status === 'running') {
+    if (!taskState.task_id || Date.now() - taskStartedAt > 180000) throw new Error('CHAT_TASK_TIMEOUT: 等待模型回复超时')
+    const content = String(taskState.content || '')
+    if (taskState.status !== get().chatPhase || content !== get().streamingContent) {
+      set({ chatPhase: taskState.status, streamingContent: content })
+    }
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    taskState = await requestChatTaskState(taskPath(taskState.task_id), 'GET', undefined, taskStartedAt)
+  }
+  if (taskState?.status !== 'completed' || typeof taskState.result?.response !== 'string' || !taskState.result.response.trim()) {
+    throw new Error(`${taskState?.error?.code || 'CHAT_TASK_FAILED'}: ${taskState?.error?.message || '本次对话没有完成'}`)
+  }
+  return taskState.result
+}
+
+const runChatReply = async (get: GetPincoState, set: SetPincoState, turn: PendingChatRecord, messages: MessageItem[], recovering = false) => {
+  const assistantId = `assistant-${turn.requestId}`
+  const origin = messages.find((item) => item.id === turn.userMessageId)
+  if (!origin) return
+  let acknowledged = Boolean(turn.taskId)
+  try {
+    const result = await pollChatReply(get, set, turn, messages.slice(0, messages.indexOf(origin) + 1), () => { acknowledged = true })
+    writeChatReply(get, set, turn, {
+      id: assistantId, role: 'assistant', content: result.response, type: origin.type === 'interview' ? 'interview' : 'text',
+      createdAt: Date.now(), agentNextAction: normalizeAgentNextAction(result.agent?.next_action),
+    })
+    set({ serviceHealth: { ...get().serviceHealth, online: true, mockMode: false, summary: '模型服务正常' } })
+    if (get().conversationId === turn.conversationId) {
+      if (Array.isArray(result.search_results)) set({ jobSearchResults: result.search_results })
+      const suggestion = result.progress_suggestion
+      if (suggestion?.company && suggestion?.position && suggestion?.status in statusLabels) {
+        const status = suggestion.status as JobStatus
+        set({ pendingJobEvent: { id: `agent-progress-${Date.now()}`, company: suggestion.company,
+          position: suggestion.position, status, statusLabel: statusLabels[status],
+          date: new Date().toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' }),
+          confidence: 1, rawText: suggestion.prompt || origin.content } })
+      }
+      if (get().interviewState?.active && (get().interviewState?.round || 0) >= 5) set({ interviewState: null })
+    }
+    trackProductEvent(recovering ? 'chat.send.recovered' : 'chat.send.succeeded', get().userProfile?.user_id, { scenario: turn.scenario, mode: 'call_container_polling' })
+  } catch (error) {
+    const detail = String(error instanceof Error ? error.message : error)
+    const statusCode = Number((error as { statusCode?: number })?.statusCode || 0)
+    const rejected = statusCode >= 400 && statusCode < 500 && ![408, 429].includes(statusCode)
+    const reason = !acknowledged ? (rejected ? '服务端未接受这条消息。' : '暂未确认这条消息是否送达。')
+      : /SESSION_REQUIRED|用户会话已过期/i.test(detail) ? '登录状态未能恢复。'
+      : /LLM_AUTH_FAILED|LLM_INSUFFICIENT_BALANCE|余额不足/i.test(detail) ? '模型服务配置或余额异常。'
+      : /429|rate limit|quota|限流|额度/i.test(detail) ? '模型请求暂时受到限流。'
+      : '这次回复没有及时返回。'
+    const partial = get().streamingContent
+    writeChatReply(get, set, turn, {
+      id: assistantId, role: 'assistant', type: 'text', createdAt: Date.now(), transient: true,
+      content: `${partial ? `${partial}\n\n（回复未完成）\n\n` : ''}${reason}你的原消息已保留，可点击“重试上一问”。`,
+      quickActions: [{ kind: 'retry_chat', label: '重试上一问', prompt: origin.content, requestId: turn.requestId,
+        replaceFromMessageId: turn.replaceFromMessageId, retryUserMessageId: origin.id }],
+    })
+    trackProductEvent('chat.send.failed', get().userProfile?.user_id, { scenario: turn.scenario })
+  } finally {
+    if (readPendingChat()?.requestId === turn.requestId) writePendingChat(null)
+  }
 }
 
 const statusLabels: Record<JobStatus, string> = {
@@ -351,6 +567,9 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   miniappReadiness: null,
   runtimeInfo: defaultRuntimeInfo,
   messages: [welcomeMessage],
+  conversationId: getCurrentConversationId(),
+  chatConversationId: null,
+  chatPhase: 'idle',
   bookings: [],
   notifications: [],
   serviceTimeline: [],
@@ -373,6 +592,43 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   supportDueFollowUps: [],
   supportFeedbackCheckInId: null,
   conversationHistory: [],
+  composerDrafts: readComposerDrafts(),
+
+  setComposerDraft: (sessionId, value, editingMessageId) => {
+    if (!sessionId) return
+    const drafts = get().composerDrafts
+    const previous = drafts[sessionId]
+    const bounded = value.length > 6000 ? value.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, '') : value
+    if (bounded ? previous?.value === bounded && previous.editingMessageId === editingMessageId : !previous) return
+    const next = { ...drafts }
+    if (bounded) next[sessionId] = { value: bounded, editingMessageId, updatedAt: Date.now() }
+    else delete next[sessionId]
+    composerDraftsDirty = true
+    set({ composerDrafts: next })
+    if (!composerDraftWrite) composerDraftWrite = setTimeout(() => get().flushComposerDrafts(), 300)
+  },
+
+  flushComposerDrafts: () => {
+    if (composerDraftWrite) clearTimeout(composerDraftWrite)
+    composerDraftWrite = undefined
+    if (!composerDraftsDirty) return true
+    try {
+      const entries = Object.entries(get().composerDrafts)
+      if (entries.length) Taro.setStorageSync(COMPOSER_DRAFTS_KEY, JSON.stringify(entries))
+      else Taro.removeStorageSync(COMPOSER_DRAFTS_KEY)
+      composerDraftsDirty = false
+      return true
+    } catch {
+      // Keep the in-memory draft editable if device storage is unavailable.
+      return false
+    }
+  },
+
+  clearComposerDrafts: () => {
+    composerDraftsDirty = true
+    set({ composerDrafts: {} })
+    get().flushComposerDrafts()
+  },
 
   loadMessages: () => {
     try {
@@ -396,30 +652,35 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       Taro.setStorageSync(STORAGE_KEY, JSON.stringify(state.messages.filter((message) => !message.transient)))
       const userId = state.userProfile?.user_id
       const session = conversationSessionFrom(
-        getCurrentConversationId(), state.messages, state.conversationMeta.scenario, state.conversationMeta.title,
+        state.conversationId, state.messages, state.conversationMeta.scenario, state.conversationMeta.title,
       )
-      if (userId && session) {
-        void apiRequest('/api/v1/conversations/sync', 'POST', { user_id: userId, session })
-          .catch((error) => console.warn('[Store] cloud conversation sync failed; local copy retained', error))
-      }
+      if (session) syncConversation(userId, session)
     } catch (e) {
       console.error('[Store] save messages failed', e)
     }
   },
 
   clearMessages: async () => {
+    if (get().isSending) throw new Error('正在处理一条消息，请结束后再清空对话')
     const userId = get().userProfile?.user_id
     if (!userId) throw new Error('用户身份尚未准备好')
-    const result = await apiRequest<{ messages: MessageItem[] }>('/api/v1/account/messages/clear', 'POST', { user_id: userId })
-    set({ messages: result.messages, interviewState: null, pendingJobEvent: null })
+    accountsClearingConversations.add(userId)
+    set({ isSending: true })
     try {
-      Taro.removeStorageSync(STORAGE_KEY)
-      Taro.removeStorageSync(HISTORY_STORAGE_KEY)
-      setCurrentConversationId()
-    } catch (e) {
-      console.error('[Store] clear messages failed', e)
+      await Promise.all([...syncConversationQueue].filter(([key]) => key.startsWith(`${userId}:`)).map(([, sync]) => sync))
+      const result = await apiRequest<{ messages: MessageItem[] }>('/api/v1/account/messages/clear', 'POST', { user_id: userId })
+      get().clearComposerDrafts()
+      const conversationId = setCurrentConversationId()
+      set({ conversationId, messages: result.messages, conversationHistory: [], interviewState: null, pendingJobEvent: null })
+      try {
+        Taro.removeStorageSync(STORAGE_KEY)
+        Taro.removeStorageSync(HISTORY_STORAGE_KEY)
+        writePendingChat(null)
+      } catch (e) { console.error('[Store] clear messages failed', e) }
+    } finally {
+      accountsClearingConversations.delete(userId)
+      set({ isSending: false })
     }
-    set({ conversationHistory: [] })
   },
 
   loadTodayTasks: () => {
@@ -556,6 +817,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   bootstrap: async () => {
     if (bootstrapPromise) return bootstrapPromise
     bootstrapPromise = (async () => {
+    const launchedConversationId = get().conversationId
     let runtimeInfo = defaultRuntimeInfo
     try {
       const payload = await getBootstrapPayload()
@@ -563,7 +825,8 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       const data = await bootstrapMiniapp(payload)
       setApiSessionToken(data.session_token)
 
-      // Load local messages first; only use server messages if local is empty
+      // Bootstrap's legacy messages are not scoped to a session. Never merge
+      // them into a known local conversation (including a newly opened empty one).
       let localMessages: MessageItem[] = []
       try {
         const raw = Taro.getStorageSync(STORAGE_KEY)
@@ -578,7 +841,9 @@ export const usePincoStore = create<PincoState>((set, get) => ({
         wechatReady: data.wechat_ready,
         miniappReadiness: data.miniapp_readiness,
         runtimeInfo,
-        messages: mergeMessages(localMessages, data.messages?.length > 0 ? data.messages : [welcomeMessage]),
+        ...(get().conversationId === launchedConversationId && get().messages.every((item) => item.id === 'welcome')
+          ? { messages: localMessages.length ? localMessages : mergeMessages([], data.messages?.length > 0 ? data.messages : [welcomeMessage]) }
+          : {}),
         bookings: data.bookings,
         notifications: data.notifications || [],
         serviceTimeline: data.service_timeline,
@@ -652,150 +917,49 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   },
 
   recoverPendingChat: async () => {
-    if (chatRecoveryPromise) return chatRecoveryPromise
-    chatRecoveryPromise = (async () => {
-      const pending = readPendingChat()
-      if (!pending) return
-
-      try {
-        if (!get().userProfile?.user_id) await get().bootstrap()
-        const userId = get().userProfile?.user_id
-        if (!userId) throw new Error('启动会话未完成，暂时无法恢复这条回复')
-
-        // App/page lifecycle hooks can run before the screen's loadMessages
-        // effect. Hydrate the local conversation here as well so recovery
-        // never drops the pending request just because React has not rendered
-        // the cached user turn yet.
-        let locallySavedMessages: MessageItem[] = []
-        try {
-          const raw = Taro.getStorageSync(STORAGE_KEY)
-          if (raw) locallySavedMessages = (JSON.parse(raw) as MessageItem[]).filter((message) => !message.transient)
-        } catch (error) {
-          console.warn('[Store] read local messages for recovery failed', error)
-        }
-        const messages = mergeMessages(
-          locallySavedMessages,
-          get().messages.filter((message) => (message.role === 'user' || message.role === 'assistant') && !message.transient),
-        )
-        set({ messages })
-        const userIndex = messages.findIndex((message) => message.id === pending.userMessageId)
-        const userMessage = userIndex >= 0 ? messages[userIndex] : null
-        if (!userMessage) {
-          writePendingChat(null)
-          set({ isSending: false, isStreaming: false, streamingContent: '' })
-          return
-        }
-
-        // If bootstrap already restored the persisted answer, just release the
-        // stale local spinner instead of replaying the model request.
-        const restoredAnswer = messages.slice(userIndex + 1).find((message) => message.role === 'assistant' && message.content?.trim())
-        if (restoredAnswer) {
-          recoveredChatRequestIds.add(pending.requestId)
-          writePendingChat(null)
-          set({ isSending: false, isStreaming: false, streamingContent: '' })
-          return
-        }
-
-        set({
-          conversationMeta: {
-            ...get().conversationMeta,
-            title: buildConversationTitle(pending.scenario),
-            scenario: pending.scenario,
-          },
-          isSending: true,
-          isStreaming: true,
-        })
-
-        const payload: any = {
-          user_id: userId,
-          scenario: pending.scenario,
-          replace_from_message_id: pending.replaceFromMessageId,
-          request_id: pending.requestId,
-          messages: messages.map((message) => ({ id: message.id, role: message.role, content: message.content })),
-        }
-        if (pending.interviewMode) {
-          payload.interview_mode = true
-          payload.interview_round = pending.interviewRound
-          payload.interview_position = pending.interviewPosition
-        }
-
-        const recoveryStartedAt = Date.now()
-        let taskState: any = await requestChatTaskState('/api/v1/chat/tasks', 'POST', payload, recoveryStartedAt)
-        if (taskState?.task_id) writePendingChat({ ...pending, taskId: String(taskState.task_id) })
-        let lastVisibleContent = ''
-        while (taskState?.status === 'queued' || taskState?.status === 'running') {
-          const currentContent = String(taskState.content || '')
-          if (currentContent !== lastVisibleContent) {
-            lastVisibleContent = currentContent
-            set({ streamingContent: currentContent })
-          }
-          if (Date.now() - recoveryStartedAt > 180000) throw new Error('CHAT_TASK_TIMEOUT: 等待模型回复超时，请重试上一问')
-          await new Promise((resolve) => setTimeout(resolve, 900))
-          taskState = await requestChatTaskState(
-            `/api/v1/chat/tasks/${encodeURIComponent(taskState.task_id)}?user_id=${encodeURIComponent(userId)}`,
-            'GET',
-            undefined,
-            recoveryStartedAt,
-          )
-        }
-
-        if (taskState?.status !== 'completed' || typeof taskState.result?.response !== 'string' || !taskState.result.response.trim()) {
-          const detail = taskState?.error?.message || '本次回复尚未完成，请重试上一问。'
-          throw new Error(detail)
-        }
-
-        recoveredChatRequestIds.add(pending.requestId)
-        const assistantId = `assistant-${pending.requestId}`
-        const currentMessages = get().messages
-        const alreadyAdded = currentMessages.some((message) => message.id === assistantId)
-        set({
-          messages: alreadyAdded ? currentMessages : [...currentMessages, {
-            id: assistantId,
-            role: 'assistant',
-            content: taskState.result.response,
-            type: 'text',
-            createdAt: Date.now(),
-            agentNextAction: normalizeAgentNextAction(taskState.result?.agent?.next_action),
-          }],
-          isSending: false,
-          isStreaming: false,
-          streamingContent: '',
-          serviceHealth: { ...get().serviceHealth, online: true, mockMode: false, summary: '模型服务正常' },
-        })
-        writePendingChat(null)
-        get().saveMessages()
-        trackProductEvent('chat.send.recovered', userId, { scenario: pending.scenario, source: 'foreground_resume' })
-      } catch (error: any) {
-        const message = String(error?.message || error || '恢复对话失败，请重试上一问')
-        console.warn('[Store] pending chat recovery failed', message)
-        recoveredChatRequestIds.add(pending.requestId)
-        writePendingChat(null)
-        const currentMessages = get().messages
-        const failureId = `chat-recovery-failed-${pending.requestId}`
-        if (!currentMessages.some((item) => item.id === failureId)) {
-          set({ messages: [...currentMessages, {
-            id: failureId,
-            role: 'assistant',
-            content: `刚才的回复没有及时回到页面。你的问题已经保留，可以点“重试上一问”继续。\n\n${message}`,
-            type: 'text',
-            createdAt: Date.now(),
-            transient: true,
-            quickActions: [{ label: '重试上一问', kind: 'retry_chat', prompt: get().messages.find((item) => item.id === pending.userMessageId)?.content || '', requestId: pending.requestId }],
-          }] })
-        }
-        set({ isSending: false, isStreaming: false, streamingContent: '' })
-      }
-    })()
+    const pending = readPendingChat()
+    if (!pending || activeChatRun) return
+    const state = get()
+    // Legacy pending records can be resolved by the exact user-message ID,
+    // but never by a generic assistant message in the currently open session.
+    const savedHistory = [...state.conversationHistory, ...readStoredHistory()]
+    const local = readStoredMessages(STORAGE_KEY)
+    const localMessages = Array.isArray(local) ? local as MessageItem[] : []
+    const conversationId = pending.conversationId
+      || ([...state.messages, ...localMessages].some((item) => item.id === pending.userMessageId)
+        ? state.conversationId
+        : savedHistory.find((item) => item.messages.some((message) => message.id === pending.userMessageId))?.id)
+    if (!conversationId) { writePendingChat(null); return }
+    if (conversationId === state.conversationId && !state.messages.some((item) => item.id === pending.userMessageId)) {
+      if (localMessages.some((item) => item.id === pending.userMessageId)) set({ messages: localMessages })
+    }
+    const messages = getTurnMessages(get(), conversationId)
+    if (!messages.some((item) => item.id === pending.userMessageId)
+      || messages.some((item) => item.id === `assistant-${pending.requestId}` && !item.transient)) {
+      writePendingChat(null)
+      return
+    }
+    const run = beginChatRun(get, set, conversationId)
+    if (!run) return
     try {
-      await chatRecoveryPromise
+      if (!get().userProfile?.user_id) {
+        await get().bootstrap()
+      }
+      // Leave the pending turn intact if startup could not authenticate.
+      if (!get().userProfile?.user_id) {
+        Taro.showToast({ title: '暂未连上服务，原消息已保留', icon: 'none' })
+        return
+      }
+      await runChatReply(get, set, { ...pending, conversationId }, messages, true)
     } finally {
-      chatRecoveryPromise = null
+      finishChatRun(set, run)
     }
   },
 
   setLaunchScene: (scene) => set({ launchScene: scene }),
 
   openConversation: (scenario = 'general', subtitle) => {
+    if (get().isSending) return
     set({
       conversationMeta: {
         title: buildConversationTitle(scenario),
@@ -808,561 +972,133 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   sendMessage: async (content, type = 'text', media, options) => {
     const trimmed = content.trim()
     if (!trimmed || get().isSending) return
-
-    // The app bootstrap runs asynchronously on launch. A user can submit the
-    // first message before the session token and user identity are ready; wait
-    // for that in-flight bootstrap instead of racing the first chat request.
-    if (!get().userProfile?.user_id) {
-      await get().bootstrap()
-    }
-
-    const now = Date.now()
-    const userMessage: MessageItem = {
-      id: `user-${now}`,
-      role: 'user',
-      content: trimmed,
-      type,
-      ...media,
-      createdAt: now,
-    }
-    const requestId = options?.requestId || `chat-${userMessage.id}-${Math.random().toString(36).slice(2, 8)}`
-    recoveredChatRequestIds.delete(requestId)
-
-    set({
-      messages: [...get().messages, userMessage],
-      isSending: true,
-      isStreaming: true,
-      streamingContent: '',
-      jobSearchResults: [],
-    })
-    get().saveMessages()
-    trackProductEvent('chat.send.started', get().userProfile?.user_id, {
-      scenario: get().conversationMeta.scenario,
-      input_type: type,
-    })
-
-    const interview = get().interviewState
-    if (interview?.active && interview.sessionId) {
-      try {
-        const result = await apiRequest<any>(`/api/v1/interview/practice/${interview.sessionId}/answer`, 'POST', {
-          user_id: get().userProfile?.user_id,
-          answer: trimmed,
-        })
-        const scores = result.scores || {}
-        const scoreLine = `内容 ${scores.content ?? '-'} · 结构 ${scores.structure ?? '-'} · 证据 ${scores.evidence ?? '-'} · 匹配 ${scores.role_fit ?? '-'} · 清晰 ${scores.clarity ?? '-'} · 应变 ${scores.adaptability ?? '-'}`
-        const report = result.report
-        const comparison = result.comparison
-        const comparisonLine = comparison
-          ? `\n\n**和上一次回答相比**：平均分 ${comparison.average_delta >= 0 ? '+' : ''}${comparison.average_delta}（${comparison.previous_average} → ${comparison.current_average}）\n评分只用于本轮纵向比较。`
-          : ''
-        const dimensions = report?.dimension_scores || {}
-        const dimensionLine = `内容 ${dimensions.content ?? '-'} · 结构 ${dimensions.structure ?? '-'} · 证据 ${dimensions.evidence ?? '-'} · 匹配 ${dimensions.role_fit ?? '-'} · 清晰 ${dimensions.clarity ?? '-'} · 应变 ${dimensions.adaptability ?? '-'}`
-        const content = result.completed
-          ? `✅ **本轮练习完成**\n\n**本题反馈**：${result.feedback}\n\n**回答改进框架**：${result.better_answer}\n\n**本题评分**：${scoreLine}${comparisonLine}\n\n**整轮得分**：${report?.overall_score ?? '-'}\n\n**六维汇总**：${dimensionLine}\n\n**做得好的**\n${(report?.strengths || []).map((item: string) => `- ${item}`).join('\n')}\n\n**优先改进**\n${(report?.improvements || []).map((item: string) => `- ${item}`).join('\n')}\n\n**下一次练习**：${report?.next_drill || '从本轮最低分维度开始'} `
-          : `**即时反馈**：${result.feedback}\n\n**回答改进框架**：${result.better_answer}\n\n**本题评分**：${scoreLine}${comparisonLine}\n\n---\n**第 ${interview.round + 1}/${interview.totalQuestions} 题**\n${result.next_question}`
-        set({
-          messages: [...get().messages, {
-            id: `assistant-${Date.now()}`,
-            role: 'assistant',
-            content,
-            type: 'interview',
-            createdAt: Date.now(),
-          }],
-          interviewState: result.completed ? null : { ...interview, round: interview.round + 1 },
-          isStreaming: false,
-          streamingContent: '',
-        })
-        get().saveMessages()
-        trackProductEvent(result.completed ? 'interview.practice.completed' : 'interview.practice.answer_succeeded', get().userProfile?.user_id, {
-          duration_minutes: interview.durationMinutes || 10,
-          question_index: interview.round,
-        })
-      } catch (error) {
-        console.error('[Store] interview practice answer failed', error)
-        set({
-          messages: [...get().messages, {
-            id: `assistant-${Date.now()}`,
-            role: 'assistant',
-            content: '这次回答没有完成评分，我已经保留你的原回答，也没有生成固定点评。请稍后点“重试本题”。',
-            type: 'interview',
-            createdAt: Date.now(),
-            quickActions: [
-              { label: '给我救场框架', kind: 'retry_chat', prompt: '我刚才这题回答评分失败了。先不要推进下一题，请根据我上一条回答给一个三步救场框架。' },
-            ],
-          }],
-          isStreaming: false,
-          streamingContent: '',
-        })
-        get().saveMessages()
-        trackProductEvent('interview.practice.answer_failed', get().userProfile?.user_id, {
-          duration_minutes: interview.durationMinutes || 10,
-          question_index: interview.round,
-        })
-      } finally {
-        set({ isSending: false, isStreaming: false })
-      }
+    if (readPendingChat()) {
+      void get().recoverPendingChat()
       return
     }
-    if (interview?.active && interview.round < 5) {
-      set({ interviewState: { ...interview, round: interview.round + 1 } })
-    }
-
-    const payload: any = {
-      user_id: get().userProfile?.user_id,
-      scenario: get().conversationMeta.scenario,
-      replace_from_message_id: options?.replaceFromMessageId,
-      request_id: requestId,
-      messages: get().messages.filter((m) => (m.role === 'user' || m.role === 'assistant') && !m.transient).map((m) => ({
-        id: m.id,
-        role: m.role,
-        content: m.content,
-      })),
-    }
-    if (interview?.active) {
-      payload.interview_mode = true
-      payload.interview_round = interview.round
-      payload.interview_position = interview.position
-    }
-
-    writePendingChat({
-      requestId,
-      userMessageId: userMessage.id,
-      scenario: get().conversationMeta.scenario,
-      replaceFromMessageId: options?.replaceFromMessageId,
-      interviewMode: Boolean(interview?.active),
-      interviewRound: interview?.round,
-      interviewPosition: interview?.position,
-      startedAt: Date.now(),
-    })
-
-    let fullContent = ''
-    // Chat generation now uses the cloud-hosting private route: start once,
-    // then retrieve persisted model deltas. This avoids the public request
-    // domain requirement while keeping the model call itself single-shot.
-    let useFallback = true
-    let streamRequestStarted = false
-    let streamErrorReceived = false
-    let streamCompleted = false
-    let requestErrorText = ''
-    let progressSuggestion: any = null
-    let agentNextAction = ''
-    let streamBuffer = ''
-    const streamDecoder = new TextDecoder('utf-8')
-    let lastStreamRenderAt = 0
-    let streamRenderTimer: ReturnType<typeof setTimeout> | undefined
-    const renderStreamingContent = (content: string, immediate = false) => {
-      const elapsed = Date.now() - lastStreamRenderAt
-      if (immediate || elapsed >= 48) {
-        if (streamRenderTimer) clearTimeout(streamRenderTimer)
-        streamRenderTimer = undefined
-        lastStreamRenderAt = Date.now()
-        set({ streamingContent: content })
-        return
-      }
-      if (streamRenderTimer) clearTimeout(streamRenderTimer)
-      streamRenderTimer = setTimeout(() => {
-        lastStreamRenderAt = Date.now()
-        streamRenderTimer = undefined
-        set({ streamingContent: content })
-      }, 48 - elapsed)
-    }
+    const conversationId = get().conversationId
+    const run = beginChatRun(get, set, conversationId, !get().interviewState?.sessionId)
+    if (!run) return
 
     try {
-      const baseUrl = getApiBaseUrl()
-      console.info('[Chat] baseUrl=', baseUrl, 'env=', process.env.TARO_ENV)
+      if (!get().userProfile?.user_id) {
+        await get().bootstrap()
+      }
+      if (!get().userProfile?.user_id) {
+        Taro.showToast({ title: '暂未连上服务，文字已保留，请重试', icon: 'none' })
+        return
+      }
+      if (get().conversationId !== conversationId) return
 
-      // 云托管 callContainer 不转发 SSE；聊天使用公网 HTTPS 的 chunked SSE。
-      const isTunnelUrl = baseUrl.includes('trycloudflare.com')
-      if (isTunnelUrl) {
-        console.info('[Chat] tunnel detected, skip streaming')
-        useFallback = true
+      const now = Date.now()
+      const current = get().messages
+      const targetId = options?.retryUserMessageId || options?.replaceFromMessageId
+      const targetIndex = targetId ? current.findIndex((item) => item.id === targetId && item.role === 'user') : -1
+      if (targetId && targetIndex < 0 && !options?.requestId) return
+      const retryMessage = options?.retryUserMessageId && targetIndex >= 0 ? current[targetIndex] : undefined
+      const userMessage: MessageItem = retryMessage || {
+        id: `user-${now}-${Math.random().toString(36).slice(2, 8)}`,
+        role: 'user', content: trimmed, type, ...media, createdAt: now,
+      }
+      const requestId = options?.requestId || `chat-${userMessage.id}`
+      const nextMessages = retryMessage
+        ? current.filter((item) => item.id !== `assistant-${requestId}` || !item.transient)
+        : [...(targetIndex >= 0 ? current.slice(0, targetIndex) : current), userMessage]
+      const interview = get().interviewState
+      const turn: PendingChatRecord = {
+        requestId, userMessageId: userMessage.id, conversationId,
+        scenario: get().conversationMeta.scenario, replaceFromMessageId: options?.replaceFromMessageId,
+        interviewMode: Boolean(interview?.active), interviewRound: interview?.round,
+        interviewPosition: interview?.position, startedAt: now,
       }
 
-      if (!useFallback) {
-      const requestStartedAt = Date.now()
-      let firstChunkLogged = false
-      streamRequestStarted = true
-      console.info('[Chat Perf] stream request started')
-      const task = Taro.request({
-        url: `${baseUrl}/api/v1/chat/stream`,
-        method: 'POST',
-        data: payload,
-        header: { 'Content-Type': 'application/json', ...getApiSessionHeaders() },
-        timeout: 90000,
-        enableChunked: true,
-      })
-
-      const hasChunkHandler = typeof (task as any).onChunkReceived === 'function'
-      console.info('[Chat] has onChunkReceived=', hasChunkHandler)
-
-      if (hasChunkHandler) {
-        (task as any).onChunkReceived((res: any) => {
-          try {
-            const chunk = new Uint8Array(res.data)
-            const text = streamDecoder.decode(chunk, { stream: true })
-            streamBuffer += text
-            const lines = streamBuffer.split('\n')
-            streamBuffer = lines.pop() || ''
-            for (const line of lines) {
-              if (line.startsWith('data: ')) {
-                try {
-                  const data = JSON.parse(line.slice(6))
-                  if (data.error) {
-                    streamErrorReceived = true
-                    requestErrorText = data.error.message || data.error.code || JSON.stringify(data.error)
-                  }
-                  if (data.chunk) {
-                    if (!firstChunkLogged) {
-                      firstChunkLogged = true
-                      console.info('[Chat Perf] first visible token ms=', Date.now() - requestStartedAt)
-                    }
-                    fullContent += data.chunk
-                    renderStreamingContent(fullContent)
-                  }
-                  if (typeof data.replace === 'string') {
-                    fullContent = data.replace
-                    renderStreamingContent(fullContent, true)
-                  }
-                  if (data.search_results && Array.isArray(data.search_results) && data.search_results.length > 0) {
-                    set({ jobSearchResults: data.search_results })
-                    console.info('[Chat] stream search results received:', data.search_results.length)
-                  }
-                  if (data.agent?.next_action) agentNextAction = normalizeAgentNextAction(data.agent.next_action)
-                  if (data.progress_suggestion) progressSuggestion = data.progress_suggestion
-                  if (data.done) streamCompleted = true
-                } catch {}
-              }
-            }
-          } catch (e) {
-            console.warn('[Chat] chunk decode failed', e)
-          }
-        })
-      } else {
-        useFallback = true
-        console.warn('[Chat] onChunkReceived not available, will fallback')
+      // Acknowledge the composer only after the turn can survive app restart.
+      if (!interview?.sessionId) writePendingChat(turn, true)
+      try {
+        Taro.setStorageSync(STORAGE_KEY, JSON.stringify(nextMessages.filter((item) => !item.transient)))
+      } catch (error) {
+        if (readPendingChat()?.requestId === requestId) writePendingChat(null)
+        throw error
       }
-
-      const response = await task
-      console.info('[Chat Perf] stream request done', {
-        durationMs: Date.now() - requestStartedAt,
-        status: response.statusCode,
-        contentLength: fullContent.length,
-        completed: streamCompleted,
-      })
-
-      // Some base-library versions may expose the complete SSE body without
-      // onChunkReceived; parse it once instead of submitting a duplicate billable request.
-      if (!hasChunkHandler && typeof response.data === 'string') {
-        for (const line of response.data.split(/\r?\n/)) {
-          if (!line.startsWith('data: ')) continue
-          try {
-            const data = JSON.parse(line.slice(6))
-            if (data.error) {
-              streamErrorReceived = true
-              requestErrorText = data.error.message || data.error.code || JSON.stringify(data.error)
-            }
-            if (data.chunk) {
-              if (!firstChunkLogged) {
-                firstChunkLogged = true
-                console.info('[Chat Perf] first visible token ms=', Date.now() - requestStartedAt)
-              }
-              fullContent += data.chunk
-            }
-            if (typeof data.replace === 'string') fullContent = data.replace
-            if (data.search_results?.length) set({ jobSearchResults: data.search_results })
-            if (data.agent?.next_action) agentNextAction = normalizeAgentNextAction(data.agent.next_action)
-            if (data.progress_suggestion) progressSuggestion = data.progress_suggestion
-            if (data.done) streamCompleted = true
-          } catch {}
-        }
-        if (fullContent) renderStreamingContent(fullContent, true)
-      }
-
-      if (response.statusCode >= 400) {
-        requestErrorText = extractApiErrorMessage(response.data) || `HTTP ${response.statusCode}`
-        throw new Error(requestErrorText)
-      }
-
-      if (requestErrorText) {
-        throw new Error(requestErrorText)
-      }
-
-      if (!streamCompleted || !fullContent || useFallback) {
-        throw new Error(streamCompleted ? 'EMPTY_LLM_RESPONSE' : 'STREAM_INTERRUPTED')
-      }
-
-      const assistantMessage: MessageItem = {
-        id: `assistant-${Date.now()}`,
-        role: 'assistant',
-        content: fullContent,
-        type: type === 'interview' ? 'interview' : 'text',
-        createdAt: Date.now(),
-        agentNextAction,
-      }
-
-      set({
-        messages: [...get().messages, assistantMessage],
-        serviceHealth: {
-          ...get().serviceHealth,
-          online: true,
-          mockMode: false,
-          summary: get().serviceHealth.summary.includes('模型服务未连接') || get().serviceHealth.summary.includes('启动服务连接失败')
-            ? '模型服务已恢复'
-            : get().serviceHealth.summary
-        },
-        isStreaming: false,
-        streamingContent: '',
-      })
-
-      if (
-        progressSuggestion?.company
-        && progressSuggestion?.position
-        && progressSuggestion?.status in statusLabels
-      ) {
-        const status = progressSuggestion.status as JobStatus
-        set({
-          pendingJobEvent: {
-            id: `agent-progress-${Date.now()}`,
-            company: progressSuggestion.company,
-            position: progressSuggestion.position,
-            status,
-            statusLabel: statusLabels[status],
-            date: new Date().toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' }),
-            confidence: 1,
-            rawText: progressSuggestion.prompt || trimmed,
-          },
-        })
-      }
-
-      if (interview?.active && interview.round >= 5) {
-        set({ interviewState: null })
-      }
-
+      set({ messages: nextMessages, jobSearchResults: [], chatPhase: 'submitting' })
+      options?.onAccepted?.()
       get().saveMessages()
-      trackProductEvent('chat.send.succeeded', get().userProfile?.user_id, {
-        scenario: get().conversationMeta.scenario,
-        mode: 'stream',
-      })
-      }
+      trackProductEvent('chat.send.started', get().userProfile?.user_id, { scenario: turn.scenario, input_type: type })
 
-      if (useFallback) {
-        throw new Error('TUNNEL_SKIP_STREAMING')
-      }
-    } catch (error: any) {
-      const streamErrorText = String(error?.message || error?.errMsg || error || '')
-      if (recoveredChatRequestIds.has(requestId)) return
-      if (streamErrorText.includes('TUNNEL_SKIP_STREAMING')) {
-        console.info('[Chat] streaming intentionally skipped; using non-streaming request')
-      } else {
-        console.warn('[Store] stream failed, trying fallback', error)
-        requestErrorText = [requestErrorText, streamErrorText].filter(Boolean).join(' ')
-      }
-
-      // Try non-streaming fallback
-      const recoverableSessionFailure = /SESSION_REQUIRED|用户会话已过期/i.test(requestErrorText)
-      const retryableTransportFailure = /STREAM_INTERRUPTED|timeout|timed out|network|fail url|连接|服务暂时不可用|HTTP 5\d\d/i.test(requestErrorText)
-      // A retryable SSE error event is still eligible for the JSON recovery
-      // path. The same request_id lets the backend replay a completed turn or
-      // restart a failed one without duplicating a successful charge.
-      const canRecover = (!streamRequestStarted || recoverableSessionFailure || retryableTransportFailure)
-        && !/429|rate limit|usage limit|quota|LLM_AUTH_FAILED|CHAT_REQUEST_ID_CONFLICT/i.test(requestErrorText)
-      if (canRecover) {
+      if (interview?.active && interview.sessionId) {
         try {
-          // SSE may have completed at the server while its connection dropped.
-          // Reuse request_id so the JSON endpoint replays, rather than executes,
-          // the same turn. A partial stream is replaced by the authoritative full response.
-          let fallbackRes: any = null
-          const taskStartedAt = Date.now()
-          let taskState: any = await requestChatTaskState(
-            '/api/v1/chat/tasks',
-            'POST',
-            payload,
-            taskStartedAt,
-          )
-          if (taskState?.task_id) {
-            const pending = readPendingChat()
-            if (pending?.requestId === requestId) writePendingChat({ ...pending, taskId: String(taskState.task_id) })
-          }
-          let lastVisibleContent = ''
-          while (taskState?.status === 'queued' || taskState?.status === 'running') {
-            const currentContent = String(taskState.content || '')
-            if (currentContent !== lastVisibleContent) {
-              lastVisibleContent = currentContent
-              fullContent = currentContent
-              renderStreamingContent(fullContent, true)
-            }
-            if (Date.now() - taskStartedAt > 180000) {
-              throw new Error('CHAT_TASK_TIMEOUT: 等待模型回复超时，请重试上一问')
-            }
-            await new Promise((resolve) => setTimeout(resolve, 450))
-            taskState = await requestChatTaskState(
-              `/api/v1/chat/tasks/${encodeURIComponent(taskState.task_id)}?user_id=${encodeURIComponent(payload.user_id)}`,
-              'GET',
-              undefined,
-              taskStartedAt,
-            )
-          }
-          if (recoveredChatRequestIds.has(requestId)) return
-          if (taskState?.status === 'completed') {
-            fallbackRes = taskState.result
-            if (typeof fallbackRes?.response === 'string') {
-              fullContent = fallbackRes.response
-              streamCompleted = Boolean(fullContent)
-              renderStreamingContent(fullContent, true)
-            }
-          } else {
-            const taskError = taskState?.error || {}
-            throw new Error(`${taskError.code || 'CHAT_TASK_FAILED'}: ${taskError.message || '这次对话没有完成，请重试上一问'}`)
-          }
-          if (fallbackRes?.response) {
-            fullContent = fallbackRes.response
-            streamCompleted = true
-            streamErrorReceived = false
-            renderStreamingContent(fullContent, true)
-            progressSuggestion = fallbackRes.progress_suggestion || null
-            console.info('[Chat] fallback success, content length=', fullContent.length)
-            const searchResults = fallbackRes?.search_results
-            agentNextAction = normalizeAgentNextAction(fallbackRes?.agent?.next_action)
-            if (searchResults && Array.isArray(searchResults) && searchResults.length > 0) {
-              set({ jobSearchResults: searchResults })
-              console.info('[Chat] search results received:', searchResults.length)
-            }
-          }
-        } catch (fallbackErr: any) {
-          console.error('[Store] fallback also failed', fallbackErr)
-          requestErrorText = [
-            requestErrorText,
-            String(fallbackErr?.message || fallbackErr?.errMsg || fallbackErr || ''),
-          ].filter(Boolean).join(' ')
-        }
-      }
-
-      if (recoveredChatRequestIds.has(requestId)) return
-      if (fullContent && streamCompleted && !streamErrorReceived) {
-        // Fallback succeeded
-        const assistantMessage: MessageItem = {
-          id: `assistant-${requestId}`,
-          role: 'assistant',
-          content: fullContent,
-          type: type === 'interview' ? 'interview' : 'text',
-          createdAt: Date.now(),
-          agentNextAction,
-        }
-        set({
-          messages: [...get().messages, assistantMessage],
-          serviceHealth: {
-            ...get().serviceHealth,
-            online: true,
-            mockMode: false,
-            summary: '模型服务正常（非流式模式）'
-          },
-          isStreaming: false,
-          streamingContent: '',
-        })
-        if (
-          progressSuggestion?.company
-          && progressSuggestion?.position
-          && progressSuggestion?.status in statusLabels
-        ) {
-          const status = progressSuggestion.status as JobStatus
+          const result = await apiRequest<any>(`/api/v1/interview/practice/${interview.sessionId}/answer`, 'POST', {
+            user_id: get().userProfile?.user_id,
+            answer: trimmed,
+          })
+          const scores = result.scores || {}
+          const scoreLine = `内容 ${scores.content ?? '-'} · 结构 ${scores.structure ?? '-'} · 证据 ${scores.evidence ?? '-'} · 匹配 ${scores.role_fit ?? '-'} · 清晰 ${scores.clarity ?? '-'} · 应变 ${scores.adaptability ?? '-'}`
+          const report = result.report
+          const comparison = result.comparison
+          const comparisonLine = comparison
+            ? `\n\n**和上一次回答相比**：平均分 ${comparison.average_delta >= 0 ? '+' : ''}${comparison.average_delta}（${comparison.previous_average} → ${comparison.current_average}）\n评分只用于本轮纵向比较。`
+            : ''
+          const dimensions = report?.dimension_scores || {}
+          const dimensionLine = `内容 ${dimensions.content ?? '-'} · 结构 ${dimensions.structure ?? '-'} · 证据 ${dimensions.evidence ?? '-'} · 匹配 ${dimensions.role_fit ?? '-'} · 清晰 ${dimensions.clarity ?? '-'} · 应变 ${dimensions.adaptability ?? '-'}`
+          const content = result.completed
+            ? `✅ **本轮练习完成**\n\n**本题反馈**：${result.feedback}\n\n**回答改进框架**：${result.better_answer}\n\n**本题评分**：${scoreLine}${comparisonLine}\n\n**整轮得分**：${report?.overall_score ?? '-'}\n\n**六维汇总**：${dimensionLine}\n\n**做得好的**\n${(report?.strengths || []).map((item: string) => `- ${item}`).join('\n')}\n\n**优先改进**\n${(report?.improvements || []).map((item: string) => `- ${item}`).join('\n')}\n\n**下一次练习**：${report?.next_drill || '从本轮最低分维度开始'} `
+            : `**即时反馈**：${result.feedback}\n\n**回答改进框架**：${result.better_answer}\n\n**本题评分**：${scoreLine}${comparisonLine}\n\n---\n**第 ${interview.round + 1}/${interview.totalQuestions} 题**\n${result.next_question}`
           set({
-            pendingJobEvent: {
-              id: `agent-progress-${Date.now()}`,
-              company: progressSuggestion.company,
-              position: progressSuggestion.position,
-              status,
-              statusLabel: statusLabels[status],
-              date: new Date().toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' }),
-              confidence: 1,
-              rawText: progressSuggestion.prompt || trimmed,
-            },
+            messages: [...get().messages, {
+              id: `assistant-${Date.now()}`,
+              role: 'assistant',
+              content,
+              type: 'interview',
+              createdAt: Date.now(),
+            }],
+            interviewState: result.completed ? null : { ...interview, round: interview.round + 1 },
+            isStreaming: false,
+            streamingContent: '',
+          })
+          get().saveMessages()
+          trackProductEvent(result.completed ? 'interview.practice.completed' : 'interview.practice.answer_succeeded', get().userProfile?.user_id, {
+            duration_minutes: interview.durationMinutes || 10,
+            question_index: interview.round,
+          })
+        } catch (error) {
+          console.error('[Store] interview practice answer failed', error)
+          set({
+            messages: [...get().messages, {
+              id: `assistant-${Date.now()}`,
+              role: 'assistant',
+              content: '这次回答没有完成评分，我已经保留你的原回答，也没有生成固定点评。请稍后点“重试本题”。',
+              type: 'interview',
+              createdAt: Date.now(),
+              quickActions: [
+                { label: '给我救场框架', kind: 'retry_chat', prompt: '我刚才这题回答评分失败了。先不要推进下一题，请根据我上一条回答给一个三步救场框架。' },
+              ],
+            }],
+            isStreaming: false,
+            streamingContent: '',
+          })
+          get().saveMessages()
+          trackProductEvent('interview.practice.answer_failed', get().userProfile?.user_id, {
+            duration_minutes: interview.durationMinutes || 10,
+            question_index: interview.round,
           })
         }
-        if (interview?.active && interview.round >= 5) {
-          set({ interviewState: null })
-        }
-        get().saveMessages()
-        writePendingChat(null)
-        trackProductEvent('chat.send.succeeded', get().userProfile?.user_id, {
-          scenario: get().conversationMeta.scenario,
-          mode: 'call_container_polling',
-        })
-      } else {
-        // Both failed
-        const isBalanceFailure = /LLM_INSUFFICIENT_BALANCE|402|insufficient[_ ]balance|余额不足/i.test(requestErrorText)
-        const isRateLimited = /429|Too Many Requests|rate limit|usage limit|quota|额度|限流|exceeded retry/i.test(requestErrorText)
-        const isSessionFailure = /SESSION_REQUIRED|用户会话已过期/i.test(requestErrorText)
-        // A user-session 401 (SESSION_REQUIRED) is not a DeepSeek credential
-        // failure. Only classify explicit provider/API-key errors as auth.
-        const isAuthFailure = /LLM_AUTH_FAILED|模型服务 API Key|invalid api.?key|authentication_error|api key appears to be invalid|api.?key.{0,30}(invalid|expired)|expired.{0,30}api.?key/i.test(requestErrorText)
-        const isServiceFailure = /5\d\d|timeout|timed out|network|fail url|连接|服务不可用/i.test(requestErrorText)
-        const reason = isBalanceFailure
-          ? '模型服务账户余额不足，暂时无法生成回复。'
-          : isRateLimited
-          ? '模型供应商返回了额度不足或请求限流。'
-          : isSessionFailure
-            ? '小程序登录状态已过期，自动恢复没有完成；请重新进入后再试。'
-          : isAuthFailure
-            ? '模型供应商拒绝了请求，通常与 API Key、权限或模型配置有关。'
-            : isServiceFailure
-              ? '这次请求遇到网络超时或服务暂时不可用。'
-              : '这次请求没有成功，可能是网络、后端或模型供应商的单次故障。'
-        const assistantContent = `${fullContent ? `${fullContent}\n\n（回复中断，以上内容可能不完整。）\n\n` : ''}${reason}\n\n我把刚才的问题保留在本机对话中。服务恢复后，点“重试上一问”即可；重试成功时，未发送成功的问题会补回对话上下文。此前已成功的对话和简历记忆不会因这次故障清空。${isServiceFailure || !isRateLimited && !isAuthFailure ? `\n\n可先检查后端依赖状态：${getApiBaseUrl()}/ready` : ''}`
-
-        set({
-          messages: [
-            ...get().messages,
-            {
-              id: `assistant-${requestId}`,
-              role: 'assistant',
-              content: assistantContent,
-              type: type === 'interview' ? 'interview' : 'text',
-              createdAt: Date.now(),
-              transient: true,
-              quickActions: [
-                {
-                  label: isRateLimited ? '稍后重试上一问' : '重试上一问',
-                  kind: 'retry_chat',
-                  prompt: trimmed,
-                  replaceFromMessageId: options?.replaceFromMessageId,
-                  requestId,
-                },
-              ],
-            }
-          ],
-          serviceHealth: {
-          online: !isBalanceFailure && !isRateLimited && !isAuthFailure && !isServiceFailure,
-            model: get().serviceHealth.model,
-            provider: get().serviceHealth.provider,
-            mockMode: false,
-            summary: isBalanceFailure ? '模型服务账户余额不足' : isRateLimited ? '模型请求被限流：稍后可重试' : isAuthFailure ? '模型鉴权或配置异常' : isServiceFailure ? '本次请求网络或服务异常' : '本次模型请求失败'
-          },
-          isStreaming: false,
-          streamingContent: '',
-        })
-        get().saveMessages()
-        writePendingChat(null)
-        trackProductEvent('chat.send.failed', get().userProfile?.user_id, {
-          scenario: get().conversationMeta.scenario,
-          rate_limited: isRateLimited,
-        })
+        return
       }
+
+      if (interview?.active && interview.round < 5) {
+        set({ interviewState: { ...interview, round: interview.round + 1 } })
+      }
+      await runChatReply(get, set, turn, nextMessages)
+    } catch (error) {
+      console.warn('[Store] chat could not be submitted', error)
+      Taro.showToast({ title: '暂时无法发送，请稍后重试', icon: 'none' })
     } finally {
-      if (streamRenderTimer) clearTimeout(streamRenderTimer)
-      if (readPendingChat()?.requestId === requestId) writePendingChat(null)
-      set({ isSending: false, isStreaming: false })
+      finishChatRun(set, run)
     }
   },
 
-  editAndResendMessage: async (messageId, content) => {
-    const current = get().messages
-    const targetIndex = current.findIndex((item) => item.id === messageId && item.role === 'user')
-    const value = content.trim()
-    if (targetIndex < 0 || !value || get().isSending) return
-    const prefix = current.slice(0, targetIndex)
-    set({ messages: prefix })
-    get().saveMessages()
-    await get().sendMessage(value, 'text', undefined, { replaceFromMessageId: messageId })
+  editAndResendMessage: async (messageId, content, onAccepted) => {
+    await get().sendMessage(content, 'text', undefined, { replaceFromMessageId: messageId, onAccepted })
   },
 
   regenerateMessage: async (messageId) => {
@@ -1429,12 +1165,13 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   },
 
   seedConversation: async (scenario, prompt, subtitle) => {
+    if (get().isSending) return
     get().openConversation(scenario, subtitle)
     await get().sendMessage(prompt, scenario === 'interview' ? 'interview' : 'text')
   },
 
   startInterview: async (position, durationMinutes = 10, setup = {}) => {
-    if (!position.trim()) return
+    if (!position.trim() || get().isSending) return
     set({
       interviewState: { active: true, round: 0, position },
       isSending: true,
@@ -1549,6 +1286,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   },
 
   resumeUpload: async (filePath: string, fileName: string) => {
+    if (get().isSending) return
     const now = Date.now()
     set({
       isSending: true,
@@ -1607,7 +1345,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   },
 
   jdAnalyze: async (jdText: string) => {
-    if (!jdText.trim()) return
+    if (!jdText.trim() || get().isSending) return
     const now = Date.now()
 
     // 先设置 conversationMeta，确保页面标题和推荐内容正确
@@ -1964,10 +1702,10 @@ export const usePincoStore = create<PincoState>((set, get) => ({
         `/api/v1/conversations?user_id=${encodeURIComponent(userId)}`,
       )
       const byId = new Map<string, ConversationSession>()
-      for (const session of [...localSessions, ...(result.sessions || [])]) {
-        if (session?.id && session.messages?.length) byId.set(session.id, session)
+      for (const session of [...(result.sessions || []), ...localSessions, ...readStoredHistory(), ...get().conversationHistory]) {
+        if (session?.id && session.messages?.length && !blockedConversationSync.has(`${userId}:${session.id}`)) byId.set(session.id, session)
       }
-      const currentId = getCurrentConversationId()
+      const currentId = get().conversationId
       const merged = [...byId.values()]
         .filter((session) => session.id !== currentId)
         .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -1976,35 +1714,22 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       Taro.setStorageSync(HISTORY_STORAGE_KEY, JSON.stringify(merged))
     } catch (error) {
       console.warn('[Store] cloud conversation history unavailable; using local copy', error)
-      set({ conversationHistory: localSessions })
+      const currentId = get().conversationId
+      set({ conversationHistory: [...new Map([...readStoredHistory(), ...get().conversationHistory]
+        .filter((session) => session.id !== currentId).map((session) => [session.id, session])).values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 50) })
     }
   },
 
   createNewConversation: () => {
-    const currentMessages = get().messages
-    const currentMeta = get().conversationMeta
-    // Only save if there's actual conversation beyond welcome
-    if (currentMessages.length > 1) {
-      const firstUserMsg = currentMessages.find((m) => m.role === 'user')
-      const title = firstUserMsg
-        ? firstUserMsg.content.slice(0, 20) + (firstUserMsg.content.length > 20 ? '...' : '')
-        : currentMeta.title
-      const session = conversationSessionFrom(getCurrentConversationId(), currentMessages, currentMeta.scenario, title)
-      if (session) {
-      const nextHistory = [session, ...get().conversationHistory.filter((item) => item.id !== session.id)].slice(0, 50)
-      set({ conversationHistory: nextHistory })
-      try {
-        Taro.setStorageSync(HISTORY_STORAGE_KEY, JSON.stringify(nextHistory))
-      } catch (e) {
-        console.error('[Store] save conversation history failed', e)
-      }
-      const userId = get().userProfile?.user_id
-      if (userId) void apiRequest('/api/v1/conversations/sync', 'POST', { user_id: userId, session })
-        .catch((error) => console.warn('[Store] archive conversation sync failed; local copy retained', error))
-      }
+    if (get().isSending && !activeChatRun?.allowNavigation) {
+      Taro.showToast({ title: '当前操作还在处理，请稍候', icon: 'none' })
+      return
     }
+    archiveCurrentConversation(get, set)
     // Reset current conversation
     set({
+      conversationId: setCurrentConversationId(),
       messages: [welcomeMessage],
       conversationMeta: {
         title: '专属会话',
@@ -2013,13 +1738,10 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       },
       interviewState: null,
       pendingJobEvent: null,
-      streamingContent: '',
-      isStreaming: false,
-      isSending: false,
+      jobSearchResults: [],
     })
     try {
       Taro.setStorageSync(STORAGE_KEY, JSON.stringify([welcomeMessage]))
-      setCurrentConversationId()
     } catch (e) {
       console.error('[Store] reset messages failed', e)
     }
@@ -2027,25 +1749,35 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   },
 
   switchToConversation: (sessionId) => {
+    if (sessionId === get().conversationId) return
+    if (get().isSending && !activeChatRun?.allowNavigation) {
+      Taro.showToast({ title: '当前操作还在处理，请稍候', icon: 'none' })
+      return
+    }
     const session = get().conversationHistory.find((s) => s.id === sessionId)
-    if (!session) {
+      || readStoredHistory().find((s) => s.id === sessionId)
+    if (!session && !get().composerDrafts[sessionId]?.value) {
       Taro.showToast({ title: '会话不存在', icon: 'none' })
       return
     }
     // Save current conversation to history first
-    get().createNewConversation()
+    archiveCurrentConversation(get, set)
+    const messages = session?.messages || [welcomeMessage]
     // Load the selected session
     set({
-      messages: session.messages,
+      conversationId: setCurrentConversationId(sessionId),
+      messages,
       conversationMeta: {
-        title: session.title,
-        subtitle: '继续和学姐往下聊',
-        scenario: session.scenario,
+        title: session?.title || '专属会话',
+        subtitle: session ? '继续和学姐往下聊' : '把问题交给学姐一起拆',
+        scenario: session?.scenario || 'general',
       },
+      interviewState: null,
+      pendingJobEvent: null,
+      jobSearchResults: [],
     })
-    setCurrentConversationId(session.id)
     try {
-      Taro.setStorageSync(STORAGE_KEY, JSON.stringify(session.messages))
+      Taro.setStorageSync(STORAGE_KEY, JSON.stringify(messages.filter((message) => !message.transient)))
     } catch (e) {
       console.error('[Store] switch conversation failed', e)
     }
@@ -2053,15 +1785,24 @@ export const usePincoStore = create<PincoState>((set, get) => ({
   },
 
   deleteConversation: (sessionId) => {
-    const next = get().conversationHistory.filter((s) => s.id !== sessionId)
+    const isDraftOnly = !get().conversationHistory.some((session) => session.id === sessionId)
+      && !readStoredHistory().some((session) => session.id === sessionId)
+    get().setComposerDraft(sessionId, '', null)
+    get().flushComposerDrafts()
+    if (isDraftOnly) return
+    const userId = get().userProfile?.user_id
+    const key = `${userId}:${sessionId}`
+    if (userId) blockedConversationSync.add(key)
+    const history = new Map([...readStoredHistory(), ...get().conversationHistory].map((item) => [item.id, item]))
+    const next = [...history.values()].filter((s) => s.id !== sessionId)
     set({ conversationHistory: next })
     try {
-      Taro.setStorageSync(HISTORY_STORAGE_KEY, JSON.stringify(next))
+      saveStoredHistory(next)
     } catch (e) {
       console.error('[Store] delete conversation failed', e)
     }
-    const userId = get().userProfile?.user_id
-    if (userId) void apiRequest(`/api/v1/conversations/${encodeURIComponent(sessionId)}?user_id=${encodeURIComponent(userId)}`, 'DELETE')
+    if (userId) void (syncConversationQueue.get(key) || Promise.resolve())
+      .then(() => apiRequest(`/api/v1/conversations/${encodeURIComponent(sessionId)}?user_id=${encodeURIComponent(userId)}`, 'DELETE'))
       .catch((error) => console.warn('[Store] cloud conversation delete failed', error))
   }
 }))

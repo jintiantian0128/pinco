@@ -256,6 +256,7 @@ const MinePage: React.FC = () => {
         user_id: userId,
         confirmation: 'DELETE',
       })
+      usePincoStore.getState().clearComposerDrafts()
       Taro.clearStorageSync()
       await Taro.showModal({ title: '数据已删除', content: '重新进入后会创建一个空白账号。', showCancel: false })
       Taro.reLaunch({ url: '/pages/conversation/index' })

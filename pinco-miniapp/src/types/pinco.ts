@@ -22,6 +22,7 @@ export interface MessageQuickAction {
     jdText?: string
   }
   replaceFromMessageId?: string
+  retryUserMessageId?: string
   requestId?: string
 }
 

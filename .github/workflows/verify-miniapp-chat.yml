@@ -1,0 +1,30 @@
+name: Verify Mini Program chat
+
+on:
+  pull_request:
+    paths: ['pinco-miniapp/**', '.github/workflows/verify-miniapp-chat.yml']
+  push:
+    branches: [main]
+    paths: ['pinco-miniapp/**', '.github/workflows/verify-miniapp-chat.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chat-regression:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pinco-miniapp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: pinco-miniapp/package-lock.json
+      - run: npm ci
+      - run: npm run test:chat
+      - run: node critical-flows.test.mjs
+      - run: npm run build:weapp
