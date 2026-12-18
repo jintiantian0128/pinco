@@ -28,26 +28,6 @@
   border-bottom: 2rpx solid rgba(0, 0, 0, 0.04);
 }
 
-/* ---- 综合求职助手说明：场景是同一段对话中的子任务，不是切换会话的 Tab ---- */
-.scenarioContext {
-  display: flex;
-  flex-direction: column;
-  gap: 4rpx;
-  padding: 8rpx 4rpx 14rpx;
-}
-
-.scenarioContextTitle {
-  font-size: 24rpx;
-  color: $color-text-primary;
-  font-weight: $font-weight-semibold;
-}
-
-.scenarioContextDesc {
-  font-size: 20rpx;
-  color: $color-text-secondary;
-  line-height: 1.5;
-}
-
 /* ---- 对话操作栏 ---- */
 .actionBar {
   display: flex;
@@ -89,43 +69,6 @@
   width: 1rpx;
   height: 20rpx;
   background: $color-divider;
-}
-
-.quickActionsWrap {
-  margin: 0 -12rpx 14rpx;
-  padding: 12rpx 12rpx 8rpx;
-  background: rgba(255, 255, 255, 0.72);
-  border-radius: 20rpx;
-}
-
-.quickActionsTitle {
-  display: block;
-  margin: 0 8rpx 10rpx;
-  color: $color-text-tertiary;
-  font-size: 20rpx;
-}
-
-.quickActionsScroll {
-  width: 100%;
-  white-space: nowrap;
-}
-
-.quickActionsRow {
-  display: inline-flex;
-  align-items: center;
-  gap: 12rpx;
-  padding: 0 4rpx 4rpx;
-}
-
-.quickActionChip {
-  flex-shrink: 0;
-  padding: 12rpx 20rpx;
-  border: 1rpx solid rgba(124, 77, 255, 0.16);
-  border-radius: 999rpx;
-  background: #fff;
-  color: $color-primary;
-  font-size: 22rpx;
-  line-height: 1.3;
 }
 
 /* ---- 历史对话弹层 ---- */
@@ -236,74 +179,86 @@
   flex-shrink: 0;
 }
 
-/* ---- 空状态引导 ---- */
-.welcomeWrap {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 48rpx 0;
+.navItem, .navPrimary {
+  font-size: 25rpx;
+  padding: 16rpx 8rpx;
+  color: $color-text-secondary;
+  white-space: nowrap;
 }
-
-.welcomeCard {
-  text-align: center;
-  margin-bottom: 40rpx;
+.navPrimary {
+  margin: 0 auto;
+  padding: 12rpx 22rpx;
+  border-radius: 32rpx;
+  color: #6546bc;
+  background: #ede8ff;
+  font-weight: 600;
 }
-
-.welcomeTitle {
+.sheet { max-height: 48vh; overflow-y: auto; padding: 0 0 8rpx; }
+.welcomeWrap { padding: 26rpx 0 36rpx; }
+.hello, .sectionTitle, .serviceName, .noticeTitle {
   display: block;
-  font-size: 36rpx;
-  font-weight: $font-weight-bold;
+  font-weight: 600;
   color: $color-text-primary;
 }
-
-.welcomeDesc {
+.hello { font-size: 42rpx; letter-spacing: 1rpx; }
+.intro, .detail, .citation, .serviceHint {
   display: block;
-  margin-top: 12rpx;
-  font-size: $font-size-sm;
+  margin-top: 8rpx;
+  line-height: 1.55;
   color: $color-text-secondary;
+  font-size: 24rpx;
 }
-
-.quickGrid {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 16rpx;
-  width: 100%;
-  margin-bottom: 32rpx;
-}
-
-.quickItem {
-  width: calc(50% - 8rpx);
-  min-height: 142rpx;
-  padding: 22rpx;
-  background: $color-bg-card;
-  border-radius: 24rpx;
-  box-shadow: $shadow-card;
-  box-sizing: border-box;
-}
-
-.quickLabel {
-  display: block;
-  font-size: $font-size-sm;
-  color: $color-primary;
-  font-weight: $font-weight-semibold;
-}
-
-.quickDesc {
-  display: block;
-  margin-top: 10rpx;
-  font-size: 21rpx;
-  color: $color-text-secondary;
-  line-height: $line-height-normal;
-}
-
-.welcomeTip {
-  font-size: $font-size-xs;
-  color: $color-text-tertiary;
-  margin-top: 24rpx;
+.services { display: flex; gap: 14rpx; margin: 30rpx 0 26rpx; }
+.service {
+  flex: 1;
+  padding: 19rpx 0 22rpx;
   text-align: center;
-  line-height: $line-height-normal;
+  background: linear-gradient(160deg,#ebe6ff,#fff);
+  border-radius: 26rpx;
+  border: 2rpx solid #e2dcf9;
+  &:nth-child(2) { background: linear-gradient(160deg,#def4ed,#fff); border-color: #cfe9e2; }
+  &:nth-child(3) { background: linear-gradient(160deg,#ffebdc,#fff); border-color: #fae3d3; }
+  &:nth-child(2) .serviceMark { color:#247862; }
+  &:nth-child(3) .serviceMark { color:#b65925; }
 }
+.serviceMark { font-size: 42rpx; color: #6844c6; font-weight: 600; }
+.serviceName { margin-top: 6rpx; font-size: 28rpx; }
+.serviceHint { font-size: 21rpx; margin-top: 4rpx; }
+.sectionTitle { font-size: 27rpx; margin: 26rpx 0 16rpx; }
+.starters, .noticeBox, .direction {
+  border-radius: 26rpx;
+  padding: 0 24rpx;
+  margin: 12rpx 0 20rpx;
+  background: #fff;
+  border: 2rpx solid #ece9f6;
+}
+.startRow, .notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 23rpx 0;
+  font-size: 27rpx;
+  line-height: 1.5;
+  color: $color-text-primary;
+  &:not(:last-child) { border-bottom: 1rpx solid #efedf6; }
+}
+.arrow { color: #886bcf; font-size: 28rpx; }
+.direction { padding: 22rpx; margin-bottom: 0; }
+.noticeBody { flex: 1; min-width: 0; }
+.noticeTitle { font-size: 26rpx; }
+.citation, .dismiss { color: #6844b6; font-size: 23rpx; padding: 10rpx 0; }
+.dismiss { padding-left: 20rpx; }
+.pills { display: flex; flex-wrap: wrap; gap: 12rpx; margin: 16rpx 0; }
+.pill {
+  padding: 14rpx 18rpx;
+  font-size: 24rpx;
+  line-height: 1.35;
+  color: #6038b1;
+  border: 2rpx solid #dfd5fa;
+  background: #fcfbff;
+  border-radius: 30rpx;
+}
+.service:active, .startRow:active, .pill:active, .navItem:active { opacity: .68; }
 
 /* ---- P0 黄金路径：经历 -> 证据 -> 岗位方向 ---- */
 .evidenceBuilder {

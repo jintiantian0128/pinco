@@ -26,5 +26,6 @@ jobs:
           cache-dependency-path: pinco-miniapp/package-lock.json
       - run: npm ci
       - run: npm run test:chat
+      - run: node --test career-entry.test.mjs
       - run: node critical-flows.test.mjs
       - run: npm run build:weapp

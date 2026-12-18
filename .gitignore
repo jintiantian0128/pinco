@@ -17,9 +17,9 @@ certs/
 *.sqlite*
 
 # Build output, dependencies and caches
-node_modules/
+node_modules
 dist/
-.venv/
+.venv
 venv/
 __pycache__/
 *.py[cod]

@@ -59,7 +59,6 @@ const MinePage: React.FC = () => {
   const membership = usePincoStore((state) => state.membership)
   const cancelBookingOrder = usePincoStore((state) => state.cancelBookingOrder)
   const refreshBookings = usePincoStore((state) => state.refreshBookings)
-  const latestBooking = bookings[0]
   const interviewJobs = jobProgress.filter((item) => ['interview1', 'interview2', 'hr'].includes(item.status))
   const appliedJobs = jobProgress.filter((item) => item.status === 'applied')
   const offerJobs = jobProgress.filter((item) => item.status === 'offer')
@@ -427,8 +426,8 @@ const MinePage: React.FC = () => {
         <View className={styles.card} onClick={() => Taro.navigateTo({ url: '/pages/career/index' })}>
           <View className={styles.progressHeader}>
             <View>
-              <Text className={styles.cardTitle}>求职证据库</Text>
-              <Text className={styles.cardDesc}>沉淀真实项目事实、岗位 JD 和定制材料；AI 只能重组事实，不能替你编经历。</Text>
+              <Text className={styles.cardTitle}>我的求职进展 · 求职证据库</Text>
+              <Text className={styles.cardDesc}>管理职业档案、真实经历、收藏岗位、定制材料和面试复盘。</Text>
             </View>
             <View className={styles.progressBadge}><Text>去完善</Text></View>
           </View>

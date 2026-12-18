@@ -1,0 +1,429 @@
+{
+  "version": "2026-12-15.1",
+  "reviewed_on": "2026-12-15",
+  "sources": {
+    "pm": {
+      "name": "智联 · 保险 AI 产品 JD",
+      "type": "岗位样本",
+      "url": "https://www.zhaopin.com/jobdetail/CC440018010J41016446202.htm",
+      "note": "先把业务流程中的困难变成可衡量目标，设计模型与规则的协同。"
+    },
+    "eval": {
+      "name": "Anthropic · Agent 评测",
+      "type": "方法文档",
+      "url": "https://www.anthropic.com/research/demystifying-evals-for-ai-agents",
+      "note": "区分行为轨迹、任务结果、评判方法和重复试验。"
+    },
+    "li": {
+      "name": "LinkedIn Learning · AI PM 评测",
+      "type": "课程摘要",
+      "url": "https://www.linkedin.com/learning/ai-evaluations-for-product-leaders-and-ai-pms/evals-for-the-ai-product-manager",
+      "note": "产品决策训练可把评测方法作为一项专项能力。"
+    },
+    "ops": {
+      "name": "OpenAI · 用户运营",
+      "type": "岗位样本",
+      "url": "https://openai.com/careers/product-engagement-manager-user-operations-san-francisco/",
+      "note": "把一线问题整理给产品团队，再把解决思路同步给一线。"
+    },
+    "eco": {
+      "name": "小红书 · 生态合作实习",
+      "type": "校招页索引",
+      "url": "https://job.xiaohongshu.com/campus/intern/position/22721",
+      "note": "比较数据合作方、协同验收、整理交付流程。"
+    },
+    "rec": {
+      "name": "小红书 · 推荐算法校招",
+      "type": "校招页索引",
+      "url": "https://job.xiaohongshu.com/campus/position/21693",
+      "note": "在排序模型、分发机制和多目标之间权衡。"
+    },
+    "ml": {
+      "name": "Google · Rules of ML",
+      "type": "方法文档",
+      "url": "https://developers.google.com/machine-learning/guides/rules-of-ml/",
+      "note": "先有可靠指标和简单基线，再逐步优化训练及服务管线。"
+    },
+    "rl": {
+      "name": "脉脉 · 大模型算法研究员",
+      "type": "校招岗位样本",
+      "url": "https://maimai.cn/n/job/geo/-2PjzYI4R3vwxH_G0gUstg",
+      "note": "训练轨迹、奖励校验、系统吞吐和实验复现需要同时考虑。"
+    },
+    "post": {
+      "name": "OpenAI · 后训练研究",
+      "type": "岗位样本",
+      "url": "https://openai.com/careers/research-engineerresearch-scientist-post-training-san-francisco/",
+      "note": "定义能力、构造训练信号、实验验证并考虑真实应用。"
+    },
+    "rd": {
+      "name": "智联 · 方正电子应用开发",
+      "type": "岗位样本",
+      "url": "https://www.zhaopin.com/jobdetail/CC201122010J40827279102.htm",
+      "note": "应用交付覆盖知识检索、插件集成、上线与性能维护。"
+    },
+    "zh": {
+      "name": "知乎 · 智能体平台横评",
+      "type": "社区摘要",
+      "url": "https://zhuanlan.zhihu.com/p/2083556059034210618",
+      "note": "可从任务执行和使用门槛观察平台；不采信平台排名。"
+    },
+    "dy": {
+      "name": "抖音 · AI 产品面试评测与运营",
+      "type": "社区摘要",
+      "url": "https://www.douyin.com/video/7717588337536157170",
+      "note": "流式体验可区分首次可见输出与总耗时，关注慢请求。"
+    },
+    "boss": {
+      "name": "BOSS 直聘 · 北京 AI 产品列表",
+      "type": "岗位列表摘要",
+      "url": "https://www.zhipin.com/zhaopin/c66f268957c6bf320nB729q4Eg~~/",
+      "note": "Agent 产品可拆成任务理解、选择工具和完成结果；不代表特定职位仍开放。"
+    },
+    "lp": {
+      "name": "猎聘 · 大模型运营实习（已暂停）",
+      "type": "历史样本",
+      "url": "https://www.liepin.com/job/1984242909.shtml",
+      "note": "历史招聘标题提示“大模型运营”也可作为实习检索词，不用于判断在招。"
+    },
+    "social22949": {
+      "name": "小红书 · AI产品经理",
+      "type": "社招样本",
+      "url": "https://job.xiaohongshu.com/social/position/22949",
+      "note": "设计办公自动化任务和 Agent 的运行、干预与效果评测。",
+      "title": "AI产品经理",
+      "company": "小红书",
+      "location": "上海",
+      "jd_description": "设计办公自动化任务和 Agent 的运行、干预与效果评测。",
+      "requirements": "本科及以上，3 年以上产品经验，需完整负责过产品方向。",
+      "salary_range": null,
+      "status": "reference_only",
+      "reviewed_on": "2026-12-15"
+    },
+    "social22799": {
+      "name": "小红书 · AI发布模型策略产品经理",
+      "type": "社招样本",
+      "url": "https://job.xiaohongshu.com/social/position/22799",
+      "note": "将图片和视频创作痛点转为模型评测与优化策略。",
+      "title": "AI发布模型策略产品经理",
+      "company": "小红书",
+      "location": "上海、北京",
+      "jd_description": "将图片和视频创作痛点转为模型评测与优化策略。",
+      "requirements": "约 1–2 年相关经验，有基模与多模态效果实践，图像视频经验优先。",
+      "salary_range": null,
+      "status": "reference_only",
+      "reviewed_on": "2026-12-15"
+    },
+    "social22643": {
+      "name": "小红书 · AI生态合作运营",
+      "type": "社招样本",
+      "url": "https://job.xiaohongshu.com/social/position/22643",
+      "note": "为智能助手评估外部数据、服务和合作伙伴。",
+      "title": "AI生态合作运营",
+      "company": "小红书",
+      "location": "北京、上海",
+      "jd_description": "为智能助手评估外部数据、服务和合作伙伴。",
+      "requirements": "本科及以上，1–3 年企业合作经验，需要方案设计与项目管理能力。",
+      "salary_range": null,
+      "status": "reference_only",
+      "reviewed_on": "2026-12-15"
+    },
+    "social3684": {
+      "name": "小红书 · 模型技术-算法工程师/专家-AI技术部",
+      "type": "社招样本",
+      "url": "https://job.xiaohongshu.com/social/position/3684",
+      "note": "研究推荐排序与大规模机器学习，观察互动与留存。",
+      "title": "模型技术-算法工程师/专家-AI技术部",
+      "company": "小红书",
+      "location": "北京、上海",
+      "jd_description": "研究推荐排序与大规模机器学习，观察互动与留存。",
+      "requirements": "计算机相关专业，本科以上，3 年以上搜广推经验，掌握 C++、Python。",
+      "salary_range": null,
+      "status": "reference_only",
+      "reviewed_on": "2026-12-15"
+    },
+    "social22676": {
+      "name": "小红书 · AI 应用工程师-电商商品与供给",
+      "type": "社招样本",
+      "url": "https://job.xiaohongshu.com/social/position/22676",
+      "note": "把商品理解和运营决策中的 AI 原型接入电商服务。",
+      "title": "AI 应用工程师-电商商品与供给",
+      "company": "小红书",
+      "location": "上海、杭州",
+      "jd_description": "把商品理解和运营决策中的 AI 原型接入电商服务。",
+      "requirements": "本科及以上，3 年及以上后端经验，掌握 Java 或 Go 等语言与服务化架构。",
+      "salary_range": null,
+      "status": "reference_only",
+      "reviewed_on": "2026-12-15"
+    },
+    "social22845": {
+      "name": "小红书 · AI办公产品-策略方向",
+      "type": "社招样本",
+      "url": "https://job.xiaohongshu.com/social/position/22845",
+      "note": "设计 Agent 规划、记忆和工具使用策略，确定任务成功标准。",
+      "title": "AI办公产品-策略方向",
+      "company": "小红书",
+      "location": "北京、上海、杭州",
+      "jd_description": "设计 Agent 规划、记忆和工具使用策略，确定任务成功标准。",
+      "requirements": "本科及以上，1 年以上 AI、Agent 或搜索推荐产品经验，应用落地经验优先。",
+      "salary_range": null,
+      "status": "reference_only",
+      "reviewed_on": "2026-12-15"
+    }
+  },
+  "roles": [
+    {
+      "family": "产品",
+      "name": "AI 应用产品经理",
+      "keywords": [
+        "产品经理",
+        "AI产品",
+        "需求分析",
+        "用户访谈"
+      ],
+      "daily": "访谈并选出值得做的场景，把流程拆成模型、规则和人工环节。",
+      "tradeoff": "需要反复协调，功能上线后仍要跟踪业务效果。",
+      "trial": "从校园办事流程找一个瓶颈，写出不用 AI 的方案与对照指标。",
+      "probe": "你如何证明这个问题值得先解决？",
+      "sources": [
+        "pm",
+        "zh"
+      ],
+      "examples": [
+        "social22949"
+      ]
+    },
+    {
+      "family": "产品",
+      "name": "Agent 产品经理",
+      "keywords": [
+        "agent产品",
+        "智能体",
+        "工具调用"
+      ],
+      "daily": "梳理多步任务，决定何时澄清、何时调用工具、失败如何继续。",
+      "tradeoff": "小概率中断也要逐条复查。",
+      "trial": "画出选课助手流程，补两条信息缺失和重试路径。",
+      "probe": "用户改了条件后，哪些步骤需要重做？",
+      "sources": [
+        "boss",
+        "eval"
+      ],
+      "examples": [
+        "social22845",
+        "social22949"
+      ]
+    },
+    {
+      "family": "产品",
+      "name": "模型评测产品经理",
+      "keywords": [
+        "评测产品",
+        "评估产品",
+        "验收",
+        "eval"
+      ],
+      "daily": "定义什么叫任务成功，把用户反馈转成评测集和发布标准。",
+      "tradeoff": "指标口径会引发争议，需和多方校准。",
+      "trial": "为校园问答写五个问题与评分依据，列一例答案对但过程错的情况。",
+      "probe": "什么样的错误足以阻止发布？",
+      "sources": [
+        "eval",
+        "li"
+      ],
+      "examples": [
+        "social22799"
+      ]
+    },
+    {
+      "family": "运营",
+      "name": "AI 用户运营",
+      "keywords": [
+        "用户运营",
+        "用户反馈",
+        "社群",
+        "AI运营",
+        "产品运营"
+      ],
+      "daily": "整理用户反馈，找共性问题，设计引导并检查是否真正解决。",
+      "tradeoff": "常要重复处理相似问题并持续跟进。",
+      "trial": "把十条社团反馈分组，选一个问题，写出干预和回访计划。",
+      "probe": "怎样区分少数人大声抱怨与普遍困难？",
+      "sources": [
+        "ops",
+        "ml"
+      ],
+      "examples": []
+    },
+    {
+      "family": "运营",
+      "name": "模型数据与评测运营",
+      "keywords": [
+        "数据运营",
+        "标注",
+        "评测运营",
+        "模型运营",
+        "大模型运营",
+        "质检"
+      ],
+      "daily": "抽样、标注、复核分歧，维护案例库，跟踪新版本错误。",
+      "tradeoff": "细节多，需长期保持判断一致性。",
+      "trial": "选六条模型回答，写判分规则，请同学独立打分并解决分歧。",
+      "probe": "哪两个案例最容易被打出不同分数？",
+      "sources": [
+        "eval",
+        "ops",
+        "lp"
+      ],
+      "examples": []
+    },
+    {
+      "family": "运营",
+      "name": "AI 生态合作运营",
+      "keywords": [
+        "生态",
+        "合作",
+        "项目管理",
+        "行业调研",
+        "竞品"
+      ],
+      "daily": "调研伙伴，核实数据可用范围，跟进接入与验收。",
+      "tradeoff": "需要追踪多个团队的进度，处理交付延期。",
+      "trial": "对比两个校园信息源，记录覆盖、更新频率、授权和验收样例。",
+      "probe": "你会怎样判断新数据源值得接入？",
+      "sources": [
+        "eco",
+        "ops"
+      ],
+      "examples": [
+        "social22643"
+      ]
+    },
+    {
+      "family": "算法",
+      "name": "推荐算法工程师",
+      "keywords": [
+        "推荐算法",
+        "排序",
+        "召回",
+        "机器学习"
+      ],
+      "daily": "构建候选集，训练排序模型，对比点击、长期使用和多样性。",
+      "tradeoff": "短期指标变好也可能损害长期体验。",
+      "trial": "对公开样例比较热门排序与个性排序，检查小众项目是否消失。",
+      "probe": "如果点击升高但用户很快退出，你会查什么？",
+      "sources": [
+        "rec",
+        "ml"
+      ],
+      "examples": [
+        "social3684"
+      ]
+    },
+    {
+      "family": "算法",
+      "name": "大模型后训练算法工程师",
+      "keywords": [
+        "后训练",
+        "微调",
+        "强化学习",
+        "大模型算法",
+        "sft"
+      ],
+      "daily": "设计数据与奖励，对照不同训练方案并分析能力退化。",
+      "tradeoff": "训练周期和资源限制使试错成本较高。",
+      "trial": "在小样例上设计奖励标准，找出只会迎合评分的回答。",
+      "probe": "怎么发现模型学会了投机取巧？",
+      "sources": [
+        "post",
+        "rl"
+      ],
+      "examples": []
+    },
+    {
+      "family": "算法",
+      "name": "模型评估算法工程师",
+      "keywords": [
+        "模型评估",
+        "自动评测",
+        "评估算法",
+        "评测算法",
+        "统计"
+      ],
+      "daily": "构建评估器并校准人工判断，分析错误分布与稳定性。",
+      "tradeoff": "需处理判断噪声，单次分数常不足以下结论。",
+      "trial": "做一张自动评分与人工评分对照表，比较漏判和误判。",
+      "probe": "换一批样本后结论还成立吗？",
+      "sources": [
+        "eval",
+        "ml"
+      ],
+      "examples": []
+    },
+    {
+      "family": "研发",
+      "name": "AI 应用开发工程师",
+      "keywords": [
+        "研发",
+        "开发",
+        "编程",
+        "rag",
+        "应用工程师",
+        "知识库"
+      ],
+      "daily": "把检索、模型和业务接口接起来，写测试并排查失败。",
+      "tradeoff": "上线后的稳定性和维护占用大量精力。",
+      "trial": "给三份公开课程说明做检索问答，展示引用及无答案时的处理。",
+      "probe": "回答错时怎么区分没搜到和读错了？",
+      "sources": [
+        "rd",
+        "eval"
+      ],
+      "examples": [
+        "social22676"
+      ]
+    },
+    {
+      "family": "研发",
+      "name": "AI 推理与平台工程师",
+      "keywords": [
+        "推理",
+        "平台工程",
+        "性能",
+        "infra",
+        "延迟"
+      ],
+      "daily": "测量响应、资源消耗和吞吐，定位慢请求，验证优化效果。",
+      "tradeoff": "需要深入系统细节，常在成本和速度间取舍。",
+      "trial": "用模拟日志比较首字、完整响应和最慢一批请求，解释差异。",
+      "probe": "为什么平均耗时下降，投诉却增加？",
+      "sources": [
+        "ml",
+        "dy",
+        "rl"
+      ],
+      "examples": []
+    },
+    {
+      "family": "研发",
+      "name": "大模型研究工程师",
+      "keywords": [
+        "研究",
+        "科研",
+        "实验",
+        "论文",
+        "研究员"
+      ],
+      "daily": "复现实验，建设训练和评估工具，把研究假设落成可复查的结果。",
+      "tradeoff": "需要记录失败实验，探索结果存在不确定性。",
+      "trial": "选一个公开小实验，固定数据和随机种子，只改变一个因素再比较。",
+      "probe": "如何排除提升来自数据切分变化？",
+      "sources": [
+        "post",
+        "rl",
+        "ml"
+      ],
+      "examples": []
+    }
+  ]
+}

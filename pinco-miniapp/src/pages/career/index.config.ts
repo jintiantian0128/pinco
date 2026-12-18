@@ -1,4 +1,4 @@
 export default definePageConfig({
-  navigationBarTitleText: '求职证据库',
+  navigationBarTitleText: '我的求职进展',
   enablePullDownRefresh: true,
 })

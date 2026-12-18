@@ -46,7 +46,6 @@ const dateOffset = (days: number) => {
 
 const ExpertCenterPage: React.FC = () => {
   usePageAnalytics('expert-center')
-  const userProfile = usePincoStore((state) => state.userProfile)
   const bootstrap = usePincoStore((state) => state.bootstrap)
   const [application, setApplication] = useState<ExpertApplication | null>(null)
   const [expert, setExpert] = useState<ExpertProfile | null>(null)

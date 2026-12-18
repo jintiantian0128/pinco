@@ -1,0 +1,169 @@
+"""Refresh the local market from reviewed public listings or allowed JSON-LD detail pages.
+
+stdin: JSON array; use --check-urls for [{"platform": ..., "url": ...}].
+Never send user data to a provider or follow login/challenge redirects.
+"""
+import argparse
+import fcntl
+from html import unescape
+from html.parser import HTMLParser
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import datetime
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.robotparser import RobotFileParser
+
+import market
+
+AGENT = "PincoCareersBot/1.0"
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def read_page(url):
+    with build_opener(NoRedirect).open(Request(url, headers={"User-Agent": AGENT}), timeout=8) as page:
+        if page.status != 200:
+            raise ValueError("not available")
+        return page.read(1_500_000).decode("utf8", "replace")
+
+
+class Metadata(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.capture = False
+        self.items = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.capture = "ld+json" in (dict(attrs).get("type") or "")
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.capture = False
+
+    def handle_data(self, data):
+        if self.capture:
+            try:
+                raw = json.loads(data)
+                self.items.extend(raw if isinstance(raw, list) else raw.get("@graph", [raw]))
+            except (ValueError, AttributeError):
+                pass
+
+
+def parse_detail(raw, html):
+    result = dict(raw, status="unverified")
+    if re.search("验证码|安全验证|请稍候|请完成验证|captcha|访问受限", html[:16000], re.I):
+        return dict(result, status="blocked")
+    if market.BLOCKED.search(html):
+        return dict(result, status="closed")
+    parser = Metadata()
+    parser.feed(html)
+    listings = [item for item in parser.items if isinstance(item, dict) and item.get("@type") == "JobPosting"]
+    if len(listings) != 1:
+        return result
+    jd = listings[0]
+    location = jd.get("jobLocation") or {}
+    if isinstance(location, list):
+        location = location[0]
+    address = location.get("address") or {}
+    company = (jd.get("hiringOrganization") or {}).get("name")
+    text = " ".join(unescape(re.sub(r"<[^>]*>", " ", jd.get("description") or "")).split())
+    if not text or not company or not jd.get("title") or not address.get("addressLocality"):
+        return result
+    result.update(status="detail", title=jd["title"], company=company,
+                  location=address["addressLocality"], summary=text[:85])
+    sections = re.split(r"(?:任职要求|岗位要求|任职资格|应聘条件)\s*[：:]?", text, maxsplit=1)
+    if len(sections) == 2:
+        result.update(jd_description=sections[0].strip(), requirements=sections[1].strip())
+    elif isinstance(jd.get("qualifications"), str):
+        result.update(jd_description=text, requirements=jd["qualifications"])
+    salary = jd.get("baseSalary")
+    if isinstance(salary, dict) and isinstance(salary.get("value"), dict):
+        pay = salary["value"]
+        if all(pay.get(k) for k in ("minValue", "maxValue", "unitText")) and salary.get("currency"):
+            result["salary_range"] = f"{pay['minValue']}-{pay['maxValue']} {salary['currency']}/{pay['unitText']}"
+    end = jd.get("validThrough")
+    if end:
+        result["expires_at"] = end + "T23:59:59+08:00" if len(end) == 10 else end
+    return result
+
+
+def crawl(items):
+    policies, last = {}, {}
+    for entry in items[:40]:
+        key = entry["platform"]
+        url = market.canonical(key, entry["url"])
+        if not url:
+            raise ValueError("unknown source or listing path")
+        origin = "https://" + urlsplit(url).netloc
+        row = dict(platform=key, url=url, checked_at=datetime.now(market.TZ).isoformat())
+        try:
+            if origin not in policies:
+                policies[origin] = None
+                rules = RobotFileParser()
+                rules.parse(read_page(origin + "/robots.txt").splitlines())
+                policies[origin] = rules
+                last[origin] = time.monotonic()
+            policy = policies[origin]
+            if not policy or not policy.can_fetch(AGENT, url):
+                print(key, "skip: unavailable or disallowed", file=sys.stderr)
+                continue
+            delay = max(5, policy.crawl_delay(AGENT) or 0)
+            rate = policy.request_rate(AGENT)
+            if rate:
+                delay = max(delay, rate.seconds / max(rate.requests, 1))
+            if delay > 60:
+                continue
+            time.sleep(max(0, last[origin] + delay - time.monotonic()))
+            last[origin] = time.monotonic()
+            record = parse_detail(row, read_page(url))
+            if record["status"] == "blocked":
+                policies[origin] = None
+            yield market.validate(record, datetime.now(market.TZ))
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+            policies[origin] = None
+            print(key, "skip:", type(exc).__name__, file=sys.stderr)
+
+
+def update(items):
+    path = market.LOCAL
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with (path.parent / "index.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now = datetime.now(market.TZ)
+        previous = json.loads((path if path.exists() else market.SEED).read_text(encoding="utf8"))
+        new = market.merge(previous, items, now)
+        archive = path.with_name("job_history.json")
+        saved = json.loads(archive.read_text(encoding="utf8")) if archive.is_file() else {}
+        history = market.history(saved, previous + items, now)
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf8") as backup:
+            json.dump(history, backup, ensure_ascii=False)
+            backup.flush()
+            os.fsync(backup.fileno())
+        os.replace(backup.name, archive)
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf8") as f:
+            json.dump(new, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, path)
+        fresh = [r for r in new if market.fresh(r, now)]
+        return {"received": len(items), "history": len(history), "eligible": len(fresh), "excluded": len(new) - len(fresh),
+                "by_platform": {s: sum(r["platform"] == s for r in fresh) for s in market.SITES}}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-urls", action="store_true")
+    args = parser.parse_args()
+    incoming = json.load(sys.stdin)
+    if args.check_urls:
+        incoming = list(crawl(incoming))
+        if not incoming:
+            sys.exit("No verifiable response; snapshot unchanged")
+    print(json.dumps(update(incoming), ensure_ascii=False))

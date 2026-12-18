@@ -1,0 +1,32 @@
+name: Refresh public career listings
+on:
+  schedule:
+    - cron: '17 0 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pinco-career-refresh
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Discover, validate and import
+        env:
+          PINCO_MARKET_IMPORT_TOKEN: ${{ secrets.PINCO_MARKET_IMPORT_TOKEN }}
+        run: |
+          test -n "$PINCO_MARKET_IMPORT_TOKEN" || { echo "::error::Configure PINCO_MARKET_IMPORT_TOKEN"; exit 1; }
+          python daily_market.py --publish

@@ -15,6 +15,7 @@ are intentionally excluded from production guidance.
 
 from typing import Any, Dict, List, Tuple
 import re
+import seeker
 
 
 EXPERT_KNOWLEDGE_VERSION = "ai-pm-2026.09-v1"
@@ -147,8 +148,9 @@ def select_expert_knowledge(query: str, target_role: str = "", limit: int = 4) -
 
 def build_expert_knowledge_context(query: str, target_role: str = "", limit: int = 4) -> Tuple[str, List[str]]:
     cards = select_expert_knowledge(query, target_role, limit=limit)
+    extra, roles = seeker.context(query, target_role, limit)
     if not cards:
-        return "", []
+        return extra, roles
     lines = [
         f"【Pinco AI 产品专家知识 · {EXPERT_KNOWLEDGE_VERSION}】",
         "以下是经产品侧审核的共享方法论，不是该用户的个人记忆。只在相关时使用，不得声称用户具备未提供的能力。",
@@ -160,7 +162,9 @@ def build_expert_knowledge_context(query: str, target_role: str = "", limit: int
             f"  优先追问：{'；'.join(card['probe_questions'])}",
             f"  避免误区：{'、'.join(card['anti_patterns'])}",
         ])
-    return "\n".join(lines), [card["key"] for card in cards]
+    if extra:
+        lines.append(extra)
+    return "\n".join(lines), [card["key"] for card in cards] + roles
 
 
 def ai_product_direction_summary() -> Dict[str, Any]:
