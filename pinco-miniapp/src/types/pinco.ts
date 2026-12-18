@@ -38,6 +38,8 @@ export interface MessageItem {
   feedback?: 'like' | 'dislike' | null
   quickActions?: MessageQuickAction[]
   agentNextAction?: string
+  guide?: CareerGuide
+  awaitingAnswer?: boolean
   /** Client-only status bubble; never include it in model or server history. */
   transient?: boolean
 }
@@ -334,9 +336,62 @@ export interface MiniappRuntimeInfo {
   loginCodeReady: boolean
 }
 
-export type JobPlatform = 'maimai' | 'liepin' | 'jike' | 'official' | 'all'
+export type JobPlatform = 'xiaohongshu' | 'boss' | 'zhaopin' | 'maimai' | 'liepin' | 'jike' | 'official' | 'all'
+
+export interface Assessment {
+  family: string
+  check: string[]
+  conflicts: string[]
+  missing: string[]
+  evidence_links: Array<{ term: string; id: string }>
+  exercise: string
+}
+
+export interface MarketExample {
+  title: string
+  company: string
+  location: string
+  url: string
+  jd_description: string
+  requirements: string
+}
+
+export interface CareerGuide {
+  kind: 'explore' | 'growth' | 'match' | 'coach'
+  directions: Array<{
+    role: string; family: string; daily: string; tradeoff: string; trial: string
+    growth: [string, string]; interview: [string, string]; sample_size: number
+    city: string; terms: Array<[string, number]>; reference: string; reference_url: string
+    samples: Array<{ title: string; company: string; url: string; retrieved_at: string }>
+  }>
+}
+
+export interface CareerNotice {
+  id: string; kind: 'due' | 'job' | 'next'; job?: JobSearchResult; title: string; note: string
+  job_id?: string; reminder_id?: string
+}
+
+export interface MarketBriefing {
+  stage?: string
+  watch?: boolean
+  notices?: CareerNotice[]
+  roles: string[]
+  cities: string
+  sample_size: number
+  signals: Array<{ term: string; count: number }>
+  candidates: JobSearchResult[]
+  examples: MarketExample[]
+  progress: { applied: number; interview: number; offer: number; rejected: number }
+  next?: Assessment & { job_id: string; title: string; status: string }
+}
 
 export interface JobSearchResult {
+  query?: string
+  jd_description?: string
+  requirements?: string
+  salary_range?: string
+  match_kind?: string
+  assessment?: Assessment
   title: string
   company: string
   location: string
@@ -348,7 +403,7 @@ export interface JobSearchResult {
   posted_at?: string
   verified_source?: boolean
   retrieved_at?: string
-  source_status?: 'provider_listing' | 'listing_signals_verified' | 'source_link_only' | 'expired' | 'unreachable'
+  source_status?: 'indexed_detail' | 'provider_listing' | 'listing_signals_verified' | 'source_link_only' | 'expired' | 'unreachable'
   verification_note?: string
 }
 
@@ -398,6 +453,7 @@ export interface SupportFollowUp {
 }
 
 export interface CareerProfile {
+  years_confirmed?: boolean
   target_roles: string[]
   years_experience: number
   cities: string[]
@@ -418,6 +474,12 @@ export interface CareerEvidence {
 }
 
 export interface WorkspaceJob {
+  summary?: string
+  jd_description?: string
+  requirements?: string
+  salary_range?: string
+  jd_kind?: 'summary' | 'user_text'
+  outcomes?: Array<{status: string; at: string}>
   id: string
   title: string
   company: string
@@ -434,6 +496,7 @@ export interface WorkspaceJob {
 }
 
 export interface CareerWorkspace {
+  memory_proposals?: Record<string, { value: string; source: string; updated_at?: string }>
   career_profile: CareerProfile
   career_memory: Record<string, { value: string; confidence: number; source: string; updated_at?: string }>
   conversation_profile?: {

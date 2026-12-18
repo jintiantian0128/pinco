@@ -35,3 +35,8 @@
 .scoreSummary { display: flex; align-items: baseline; gap: 16rpx; padding: 18rpx; margin: 12rpx 0; background: #ECFDF5; border-radius: 16rpx; }
 .scoreValue { color: #047857; font-size: 46rpx; font-weight: 800; }
 .scoreDelta { color: #065F46; font-size: 23rpx; }
+
+.steps, .signals { display: flex; gap: 12rpx; flex-wrap: wrap; margin: 16rpx 0 4rpx; }
+.steps text { flex: 1; padding: 16rpx 4rpx; text-align: center; border-radius: 14rpx; background: #fff; color: #57339c; font-weight: 600; font-size: 24rpx; }
+.signals text { padding: 10rpx 16rpx; color: #55339a; background: #f4efff; border-radius: 20rpx; font-size: 22rpx; }
+.next { margin: 18rpx 0; background: #f0faf6; padding: 20rpx; border-radius: 16rpx; }

@@ -5,11 +5,12 @@ import classnames from 'classnames'
 import styles from './index.module.scss'
 import { usePincoStore } from '@/store/usePincoStore'
 import { ConversationScenario, JobProgressItem, JobSearchResult, MessageItem, MessageQuickAction } from '@/types/pinco'
-import { getApiBaseUrl, apiRequest, apiUploadFile } from '@/services/api'
+import { apiRequest, apiUploadFile } from '@/services/api'
 import { trackProductEvent } from '@/services/analytics'
 import { usePageAnalytics } from '@/hooks/usePageAnalytics'
-import { buildConversationTitle } from '@/utils/format'
-import { buildJobSearchPrompt } from '@/utils/job-search'
+import { afterReply, entriesFor, type Entry } from '@/utils/career-entry'
+import type { CareerNotice, MarketBriefing, WorkspaceJob } from '@/types/pinco'
+import { savedCandidate, buildJobSearchPrompt } from '@/utils/job-search'
 
 type ChatAction = { label: string; prompt?: string; kind?: 'prompt' | 'resume' | 'jd' | 'interview' | 'progress' | 'bind' | 'review' | 'search' | 'evidence_new' | 'evidence_direction' | 'target_job' }
 
@@ -25,7 +26,7 @@ declare global {
   }
 }
 
-const quickStartCards: Array<{ title: string; desc: string; scenario: ConversationScenario; kind?: ChatAction['kind']; prompt: string }> = [
+const moreEntries: Array<Entry & {desc: string}> = [
   { title: '先做职业规划', desc: '从现在的处境，梳理方向和下一步', scenario: 'general', prompt: '我想和你一起做职业规划。请先结合你记得的职业背景给我一个初步判断；如果缺关键信息，一次只问我一个问题。我们可以一起梳理长期方向和接下来最现实的一步。' },
   { title: '我还没有简历', desc: '口述一段经历，先生成可信证据', scenario: 'resume', kind: 'evidence_new', prompt: '' },
   { title: '我有一份旧简历', desc: '上传 PDF / DOCX，再提炼真实证据', scenario: 'resume', kind: 'resume', prompt: '' },
@@ -302,29 +303,76 @@ const ConversationPage: React.FC = () => {
     void seedConversation('general', prompt, '先对齐目标，再实时找带来源的岗位')
   }
 
-  const saveSearchedJob = async (job: JobSearchResult) => {
+  const [showAllDirections, setShowAllDirections] = useState(false)
+  useEffect(() => { setShowAllDirections(false) }, [conversationId, messages.length])
+  const [expandedJobs, setExpandedJobs] = useState(false)
+  useEffect(() => { setExpandedJobs(false) }, [jobSearchResults])
+  const [toolsOpen, setToolsOpen] = useState(false)
+  const [noticesOpen, setNoticesOpen] = useState(false)
+  const [brief, setBrief] = useState<MarketBriefing | null>(null)
+  const briefNo = useRef(0)
+  const loadBrief = async () => {
+    const owner = userProfile?.user_id
+    const seq = ++briefNo.current
+    if (!owner) return
+    try {
+      const next = await apiRequest<MarketBriefing>('/api/v1/workspace/briefing?user_id=' + encodeURIComponent(owner))
+      if (seq === briefNo.current && owner === usePincoStore.getState().userProfile?.user_id) setBrief(next)
+    } catch {
+      if (seq === briefNo.current) setBrief(null)
+    }
+  }
+  useEffect(() => {
+    setBrief(null)
+    void loadBrief()
+    return () => { briefNo.current++ }
+  }, [userProfile?.user_id])
+  useDidShow(() => { void loadBrief() })
+  useEffect(() => { setToolsOpen(false); setNoticesOpen(false) }, [conversationId])
+  const showProgress = (id?: string) => {
+    setToolsOpen(false)
+    setNoticesOpen(false)
+    Taro.navigateTo({ url: '/pages/career/index' + (id ? '?job=' + encodeURIComponent(id) : '') })
+  }
+  const saveSearchedJob = async (job: JobSearchResult, coach = false) => {
     const userId = userProfile?.user_id
     if (!userId || !job.url) {
       Taro.showToast({ title: '岗位来源暂不可保存，请稍后重试', icon: 'none' })
       return
     }
     try {
-      const result = await apiRequest<{ created?: boolean }>('/api/v1/workspace/jobs', 'POST', {
-        user_id: userId,
-        title: job.title,
-        company: job.company,
-        location: job.location,
-        source: job.source || job.platform || '网络',
-        source_url: job.url,
-        jd_text: job.summary,
-        status: 'saved',
+      const result = await apiRequest<{ created?: boolean; job: WorkspaceJob }>('/api/v1/workspace/jobs', 'POST', {
+        user_id: userId, ...savedCandidate(job),
       })
-      Taro.showToast({ title: result.created ? '已收藏到求职进度' : '这个岗位已收藏', icon: 'none' })
+      if (userId !== usePincoStore.getState().userProfile?.user_id) return
+      void loadBrief()
+      if (coach) showProgress(result.job.id)
+      else Taro.showToast({ title: result.created ? '已收藏到求职进度' : '这个岗位已收藏', icon: 'none' })
     } catch (error: any) {
       Taro.showToast({ title: error?.message || '保存失败，请重试', icon: 'none' })
     }
   }
 
+  const openNotice = async (notice: CareerNotice) => {
+    const job = notice.job
+    if (!job) return showProgress(notice.job_id)
+    const owner = userProfile?.user_id
+    const result = await Taro.showModal({
+      title: job.title.slice(0, 28),
+      content: [job.company, job.location, job.summary, '来源：' + job.source + '，在招状态需核实'].filter(Boolean).join('\n'),
+      confirmText: '收藏辅导', cancelText: '返回',
+    })
+    if (result.confirm && owner === usePincoStore.getState().userProfile?.user_id) await saveSearchedJob(job, true)
+  }
+  const dismissNotice = async (notice: CareerNotice) => {
+    const userId = userProfile?.user_id
+    if (!userId) return
+    try {
+      if (notice.reminder_id) await usePincoStore.getState().updateCareerReminderStatus(notice.reminder_id, 'completed')
+      else await apiRequest('/api/v1/workspace/briefing', 'POST', {user_id: userId, seen: notice.id})
+      await loadBrief()
+    } catch { Taro.showToast({ title: '更新失败，请重试', icon: 'none' }) }
+  }
   const [showHistory, setShowHistory] = useState(false)
   const [privacyPromptVisible, setPrivacyPromptVisible] = useState(false)
   const [privacyReferrer, setPrivacyReferrer] = useState('')
@@ -441,10 +489,15 @@ const ConversationPage: React.FC = () => {
     }
   }, [messages.length, streamingContent, showEvidenceBuilder, conversationScrollKey, isSending, pendingReplyHere, chatPhase])
 
-  const hasMessages = messages.length > 1 // welcome message counts as 1
+  const hasMessages = messages.some(m => m.id !== 'welcome')
+  const shortcuts = entriesFor(brief?.stage)
+  const notices = brief?.notices || []
   const latestUserText = [...messages].reverse().find((message) => message.role === 'user')?.content || ''
   const isSearchingJobs = /(?:搜索|搜|找|推荐).{0,24}(?:岗位|职位|招聘|在招)|(?:岗位|职位).{0,16}(?:有哪些|有没有|在招|招聘)/.test(latestUserText)
   const latestMessage = [...messages].reverse().find((item) => item.id !== 'welcome')
+  const showJobResults = conversationMeta.scenario !== 'emotion' && !interviewState?.active && !isSending && !isStreaming
+    && latestMessage?.role === 'assistant' && latestMessage.type !== 'interview' && latestMessage.type !== 'jd'
+    && jobSearchResults.length > 0
   const priorityJob = pickPriorityJob(jobProgress)
 
   const handleCopyMessage = (content: string) => {
@@ -731,12 +784,14 @@ const ConversationPage: React.FC = () => {
     }
     if (item.kind === 'target_job') {
       try {
-        const result = await Taro.showActionSheet({ itemList: ['粘贴我已有的 JD', '搜索真实岗位'] })
+        const result = await Taro.showActionSheet({ itemList: ['粘贴我已有的 JD', '搜索真实岗位', '继续辅导已收藏岗位', '开始模拟面试'] })
         trackProductEvent('activation.entry.selected', userProfile?.user_id, {
-          source: result.tapIndex === 0 ? 'target_job_paste_jd' : 'target_job_search',
+          source: ['target_job_paste_jd','target_job_search','target_job_saved','target_job_interview'][result.tapIndex],
         })
         if (result.tapIndex === 0) setShowJDInput(true)
         if (result.tapIndex === 1) startConversationalJobSearch()
+        if (result.tapIndex === 2) showProgress(brief?.next?.job_id)
+        if (result.tapIndex === 3) setShowInterviewInput(true)
       } catch (error: any) {
         if (!String(error?.errMsg || '').includes('cancel')) console.warn('[GoldenPath] target job choice failed', error)
       }
@@ -786,6 +841,43 @@ const ConversationPage: React.FC = () => {
     }
   }
 
+  const chooseEntry = (entry: Entry) => {
+    if (isSending) {
+      Taro.showToast({title: '学姐正在回复，等一下再试', icon: 'none'})
+      return
+    }
+    if (editingMessageId || interviewState?.active) {
+      Taro.showToast({title: '请先完成当前对话或编辑', icon: 'none'})
+      return
+    }
+    setToolsOpen(false)
+    setNoticesOpen(false)
+    void handleChatAction(entry)
+  }
+  const services: Array<Entry & { hint: string }> = [
+    {title: '探索方向', hint: '找到适合的事', kind: 'evidence_direction'},
+    {title: '岗位匹配', hint: '看看真实机会', kind: 'search'},
+    {title: '岗位辅导', hint: '针对目标练习', kind: 'target_job'},
+  ]
+  const serviceRow = <View className={styles.services}>
+    {services.map((entry, i) => <View key={entry.title} className={styles.service} onClick={() => chooseEntry(entry)}>
+      <Text className={styles.serviceMark}>{['↗', '◎', '✎'][i]}</Text>
+      <Text className={styles.serviceName}>{entry.title}</Text>
+      <Text className={styles.serviceHint}>{entry.hint}</Text>
+    </View>)}
+  </View>
+  const noticeList = notices.length > 0 && <View className={styles.noticeBox}>
+    {notices.map(n => <View key={n.id} className={styles.notice}>
+      <View className={styles.noticeBody} onClick={() => openNotice(n)}>
+        <Text className={styles.noticeTitle}>{n.kind === 'due' ? '到期提醒' : n.kind === 'job' ? '匹配候选' : '继续跟进'} · {n.title} ›</Text>
+        <Text className={styles.detail}>{n.note}{n.kind === 'job' ? ' · 在招待核实' : ''}</Text>
+      </View>
+      <Text className={styles.dismiss} onClick={() => dismissNotice(n)}>{n.kind === 'due' ? '完成' : '忽略'}</Text>
+    </View>)}
+  </View>
+  const suggested = latestMessage && !isSending && !isStreaming && !interviewState?.active
+    ? afterReply(latestMessage, conversationMeta.scenario, showJobResults) : []
+
   const handleStartInterview = async () => {
     if (!interviewInput.trim()) return
     await startInterview(interviewInput.trim(), interviewDuration, {
@@ -833,7 +925,6 @@ const ConversationPage: React.FC = () => {
     }
   }
 
-  const saveMessages = usePincoStore((state) => state.saveMessages)
 
   const handleImageSend = async () => {
     const originConversationId = usePincoStore.getState().conversationId
@@ -1462,49 +1553,39 @@ const ConversationPage: React.FC = () => {
     <View className={styles.page}>
       {/* 综合助手不再按子意图切换会话，避免简历、岗位和面试上下文被割裂。 */}
       <View className={styles.stickyHeader}>
-        <View className={styles.scenarioContext}>
-          <Text className={styles.scenarioContextTitle}>Pinco 全周期职业伙伴</Text>
-          <Text className={styles.scenarioContextDesc}>从方向规划、简历和找岗，到面试、Offer、入职适应与职场难题；受挫时也可以先被听见，不必马上解决问题。</Text>
-        </View>
-
-        {/* 对话操作栏 */}
         <View className={styles.actionBar}>
-          <View id='chat-new' className={styles.actionBarButton} onClick={handleCreateNewConversation}>
-            <Text className={styles.actionBarIcon}>+</Text>
-            <Text className={styles.actionBarLabel}>新建</Text>
+          <View id='chat-history' className={styles.navItem} onClick={() => {setToolsOpen(false); setShowHistory(true)}}>
+            <Text>☰  历史</Text>
           </View>
-          <View className={styles.actionBarDivider} />
-          <View id='chat-history' className={styles.actionBarButton} onClick={() => setShowHistory(true)}>
-            <Text className={styles.actionBarIcon}>📜</Text>
-            <Text className={styles.actionBarLabel}>历史 {historyRows.length > 0 ? `(${historyRows.length})` : ''}</Text>
+          <View className={styles.navPrimary} onClick={() => {
+            if (hasMessages && notices.length) { setToolsOpen(false); setNoticesOpen(!noticesOpen) }
+            else showProgress()
+          }}>
+            <Text>我的求职进展{notices.length ? ' · ' + notices.length : ''}</Text>
           </View>
-          <Button className={classnames(styles.actionBarButton, styles.shareActionButton)} openType="share">
-            <Text className={styles.actionBarIcon}>↗</Text>
-            <Text className={styles.actionBarLabel}>转发邀请</Text>
-          </Button>
-          <View className={classnames(styles.actionBarButton, shareLinkBusy && styles.shareActionDisabled)} onClick={handleCopyMiniappShareLink}>
-            <Text className={styles.actionBarIcon}>⧉</Text>
-            <Text className={styles.actionBarLabel}>{shareLinkBusy ? '生成中…' : '复制体验链接'}</Text>
-          </View>
+          <View id='chat-new' className={styles.navItem} onClick={handleCreateNewConversation}><Text>＋ 新建</Text></View>
+          <View className={styles.navItem} onClick={() => {setNoticesOpen(false); setToolsOpen(!toolsOpen)}}><Text>{toolsOpen ? '收起' : '更多'}</Text></View>
         </View>
-        {hasMessages && (
-          <View className={styles.quickActionsWrap}>
-            <Text className={styles.quickActionsTitle}>快捷入口</Text>
-            <ScrollView className={styles.quickActionsScroll} scrollX enhanced showScrollbar={false}>
-              <View className={styles.quickActionsRow}>
-                {quickStartCards.map((item) => (
-                  <View
-                    key={`active-${item.title}`}
-                    className={styles.quickActionChip}
-                    onClick={() => handleChatAction({ label: item.title, prompt: item.prompt, scenario: item.scenario, kind: item.kind })}
-                  >
-                    <Text>{item.title}</Text>
-                  </View>
-                ))}
-              </View>
-            </ScrollView>
+        {noticesOpen && hasMessages && <ScrollView scrollY className={styles.sheet}>
+          <Text className={styles.citation} onClick={() => showProgress()}>查看全部进展和职业档案 →</Text>
+          {noticeList}
+        </ScrollView>}
+        {toolsOpen && <ScrollView scrollY className={styles.sheet}>
+          {hasMessages && serviceRow}
+          <View className={styles.pills}>
+            {moreEntries.map(item => <Text key={item.title} className={styles.pill}
+              onClick={() => chooseEntry(item)}>{item.title}</Text>)}
+            <Text className={styles.pill} onClick={() => {setToolsOpen(false); Taro.navigateTo({url: '/pages/job-search/index'})}}>独立筛选岗位</Text>
           </View>
-        )}
+          <View className={styles.actionBar}>
+            <Button className={classnames(styles.actionBarButton, styles.shareActionButton)} openType="share">
+              <Text className={styles.actionBarLabel}>转发邀请</Text>
+            </Button>
+            <View className={classnames(styles.actionBarButton, shareLinkBusy && styles.shareActionDisabled)} onClick={handleCopyMiniappShareLink}>
+              <Text className={styles.actionBarLabel}>{shareLinkBusy ? '生成中…' : '复制体验链接'}</Text>
+            </View>
+          </View>
+        </ScrollView>}
       </View>
 
       <ScrollView
@@ -1520,19 +1601,17 @@ const ConversationPage: React.FC = () => {
         {/* 空状态引导 */}
         {!hasMessages && !showEvidenceBuilder && (
           <View className={styles.welcomeWrap}>
-            <View className={styles.welcomeCard}>
-              <Text className={styles.welcomeTitle}>{conversationMeta.title}</Text>
-              <Text className={styles.welcomeDesc}>{conversationMeta.subtitle}</Text>
+            <Text className={styles.hello}>{historyRows.length || brief?.stage && brief.stage !== 'start' ? '今天想推进哪件事？' : '你好，我是 Pinco'}</Text>
+            <Text className={styles.intro}>从找到方向，到抓住机会，再到职场成长。</Text>
+            {serviceRow}
+            {noticeList}
+            <Text className={styles.sectionTitle}>{brief?.stage && brief.stage !== 'start' ? '你可以继续' : '你现在想聊什么？'}</Text>
+            <View className={styles.starters}>
+              {shortcuts.map(item => <View key={item.title} className={styles.startRow} onClick={() => chooseEntry(item)}>
+                <Text>{item.title}</Text><Text className={styles.arrow}>↗</Text>
+              </View>)}
             </View>
-            <View className={styles.quickGrid}>
-              {quickStartCards.map((item) => (
-                <View key={item.title} className={styles.quickItem} onClick={() => handleChatAction(item)}>
-                  <Text className={styles.quickLabel}>{item.title}</Text>
-                  <Text className={styles.quickDesc}>{item.desc}</Text>
-                </View>
-              ))}
-            </View>
-            <Text className={styles.welcomeTip}>没有新简历或目标 JD 也能开始。先把真实经历说清楚，Pinco 再帮你找方向和岗位。</Text>
+            <Text className={styles.intro}>也可以直接说说你的情况，不必马上解决问题。</Text>
           </View>
         )}
 
@@ -1653,7 +1732,7 @@ const ConversationPage: React.FC = () => {
         )}
 
         {/* 消息列表 */}
-        {messages.map((message, idx) => (
+        {messages.map((message, idx) => message.id === 'welcome' ? null : (
           <View
             key={message.id}
             id={`msg-${idx}`}
@@ -1745,6 +1824,36 @@ const ConversationPage: React.FC = () => {
                   </View>
                 </View>
               )}
+              {message === latestMessage && !isSending && !isStreaming && !interviewState?.active &&
+                conversationMeta.scenario !== 'emotion' && message.guide?.directions?.slice(0, showAllDirections ? 4 : 2).map(d => (
+                <View className={styles.direction} key={d.role}>
+                  <Text className={styles.noticeTitle}>{d.role}</Text>
+                  {message.guide?.kind === 'explore' && <>
+                    <Text className={styles.detail}>{d.daily}</Text>
+                    <Text className={styles.detail}>取舍 · {d.tradeoff}</Text>
+                  </>}
+                  <Text className={styles.detail}>{d.city} · AI {d.family}方向 · 本轮检索前 48 小时内 {d.sample_size} 条详情</Text>
+                  <Text className={styles.citation} onClick={() => Taro.setClipboardData({ data: d.reference_url })}>职业参考 · {d.reference}  复制来源</Text>
+                  {!!d.terms.length && <Text className={styles.detail}>样本提及 · {d.terms.map(([term,n]) => term + ' ' + n + '次').join('、')}</Text>}
+                  {d.samples.map(sample => <Text key={sample.url} className={styles.citation}
+                    onClick={() => Taro.setClipboardData({data: sample.url})}>{sample.company} · {sample.title} · {sample.retrieved_at.slice(0,10)}  复制来源</Text>)}
+                  {message.guide?.kind === 'coach' && <Text className={styles.detail}>模拟题 · {d.interview[0]}</Text>}
+                  {message.guide?.kind === 'growth' && <Text className={styles.detail}>成长练习 · {d.growth.join(' · ')}</Text>}
+                  <View className={styles.pills}>
+                    <Text className={styles.pill} onClick={() => startConversationalJobSearch(d.role)}>看相关岗位</Text>
+                    <Text className={styles.pill} onClick={() => chooseEntry({title: '试一试', scenario: 'general',
+                      prompt: '我想做一次' + d.role + '的模拟练习。' + (message.guide?.kind === 'coach' ? d.interview[0] : message.guide?.kind === 'growth' ? d.growth[1] : d.trial) + ' 请先给我情境材料，等我作答再反馈。'})}>试一试</Text>
+                  </View>
+                </View>
+              ))}
+              {message === latestMessage && !isSending && !isStreaming && !interviewState?.active &&
+                conversationMeta.scenario !== 'emotion' && (message.guide?.directions?.length || 0) > 2 &&
+                <Text className={styles.citation} onClick={() => setShowAllDirections(!showAllDirections)}>
+                  {showAllDirections ? '收起更多方向' : '再看' + message.guide!.directions.slice(2).map(d => d.family).join('、') + '方向'}
+                </Text>}
+              {message === latestMessage && suggested.length > 0 && <View className={styles.pills}>
+                {suggested.map(action => <Text key={action.title} className={styles.pill} onClick={() => chooseEntry(action)}>{action.title}</Text>)}
+              </View>}
               {message.role === 'assistant' && message.quickActions?.length && !isStreaming && (
                 <View className={styles.quickActionRow}>
                   {message.quickActions.map((action) => (
@@ -1799,14 +1908,14 @@ const ConversationPage: React.FC = () => {
         )}
 
         {/* 职位搜索结果 - 情绪场景下不显示 */}
-        {conversationMeta.scenario !== 'emotion' && jobSearchResults.length > 0 && (
+        {showJobResults && (
           <View className={styles.messageRow}>
             <View className={classnames(styles.avatar, styles.avatarAssistant)}>
               <Text>P</Text>
             </View>
             <View className={styles.recCardWrap}>
               <Text className={styles.recLabel}>🔍 找到 {jobSearchResults.length} 个相关岗位</Text>
-              {jobSearchResults.map((job, idx) => (
+              {jobSearchResults.slice(0, expandedJobs ? jobSearchResults.length : 3).map((job, idx) => (
                 <View key={idx} className={styles.jobCard}>
                   <View className={styles.jobCardHeader}>
                     <Text className={styles.jobTitle}>{job.title}</Text>
@@ -1814,11 +1923,17 @@ const ConversationPage: React.FC = () => {
                   </View>
                   <Text className={styles.jobCompany}>{job.company} · {job.location}</Text>
                   <Text className={styles.jobSummary}>{job.summary}</Text>
+                  {job.assessment && <>
+                    <Text className={styles.detail}>{job.assessment.evidence_links.length ? '经历也提到了 ' + job.assessment.evidence_links.map(x => x.term).join('、') : '还没有直接重合的经历证据'}</Text>
+                    {!!job.assessment.missing.length && <Text className={styles.detail}>待补证据 · {job.assessment.missing.join('、')}</Text>}
+                    <Text className={styles.detail}>{job.assessment.conflicts[0] || job.assessment.check[0] || job.assessment.exercise}</Text>
+                  </>}
+                  <Text className={styles.citation} onClick={() => saveSearchedJob(job, true)}>收藏并进入岗位辅导 →</Text>
                   <View className={styles.jobCardFooter}>
-                    <Text className={styles.jobSource}>来源: {job.source}</Text>
+                    <Text className={styles.jobSource}>{job.source} · 待核实</Text>
                     <View
                       className={styles.jobActionButton}
-                      onClick={() => Taro.navigateTo({ url: `/pages/webview/index?url=${encodeURIComponent(job.url)}` })}
+                      onClick={() => Taro.navigateTo({ url: `/pages/webview/index?url=${encodeURIComponent(job.url || '')}` })}
                     >
                       <Text className={styles.jobActionText}>打开来源</Text>
                     </View>
@@ -1829,7 +1944,7 @@ const ConversationPage: React.FC = () => {
                       className={styles.jobActionButton}
                       onClick={() => {
                         const jdContent = `${job.title} - ${job.company}\n地点: ${job.location}\n${job.summary}`
-                        jdAnalyze(jdContent)
+                        jdAnalyze([jdContent, job.jd_description, job.requirements].filter(Boolean).join("\n"))
                       }}
                     >
                       <Text className={styles.jobActionText}>解读 JD</Text>
@@ -1837,6 +1952,8 @@ const ConversationPage: React.FC = () => {
                   </View>
                 </View>
               ))}
+              {jobSearchResults.length > 3 && <Text className={styles.citation} onClick={() => setExpandedJobs(!expandedJobs)}>{expandedJobs ? '收起' : '展开其余 ' + (jobSearchResults.length - 3) + ' 个岗位'}</Text>}
+              <Text className={styles.citation} onClick={() => Taro.navigateTo({url: '/pages/job-search/index?q=' + encodeURIComponent(jobSearchResults[0].query || jobSearchResults[0].title)})}>更多岗位与筛选 →</Text>
             </View>
           </View>
         )}

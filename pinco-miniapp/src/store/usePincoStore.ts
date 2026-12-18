@@ -443,6 +443,7 @@ const runChatReply = async (get: GetPincoState, set: SetPincoState, turn: Pendin
     writeChatReply(get, set, turn, {
       id: assistantId, role: 'assistant', content: result.response, type: origin.type === 'interview' ? 'interview' : 'text',
       createdAt: Date.now(), agentNextAction: normalizeAgentNextAction(result.agent?.next_action),
+      guide: result.agent?.guide, awaitingAnswer: Boolean(result.agent?.clarification_field),
     })
     set({ serviceHealth: { ...get().serviceHealth, online: true, mockMode: false, summary: '模型服务正常' } })
     if (get().conversationId === turn.conversationId) {
@@ -1356,6 +1357,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
 
     set({
       isSending: true,
+      jobSearchResults: [],
       messages: [...get().messages, {
         id: `user-${now}`,
         role: 'user',
@@ -1369,7 +1371,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
     })
 
     try {
-      const data = await apiRequest<any>('/api/v1/jd/analyze', 'POST', { jd_text: jdText })
+      const data = await apiRequest<any>('/api/v1/jd/analyze', 'POST', { jd_text: jdText, user_id: get().userProfile?.user_id })
 
       const content = `🎯 **JD 解读报告**\n\n**岗位画像**: ${data.summary}\n\n✅ **核心要求**:\n${(data.core_requirements || []).map((r: string) => `- ${r}`).join('\n')}\n\n🔍 **隐性要求**:\n${(data.hidden_requirements || []).map((r: string) => `- ${r}`).join('\n')}\n\n🎤 **面试重点**:\n${(data.interview_focus || []).map((f: string) => `- ${f}`).join('\n')}\n\n💰 **谈薪建议**:\n${(data.salary_negotiation_tips || []).map((t: string) => `- ${t}`).join('\n')}`
 
@@ -1378,6 +1380,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
           id: `assistant-${Date.now()}`,
           role: 'assistant',
           content,
+          guide: data.guide,
           type: 'jd',
           createdAt: Date.now(),
         }],

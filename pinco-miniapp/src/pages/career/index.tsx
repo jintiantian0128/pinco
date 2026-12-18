@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react'
 import { ScrollView, Text, Textarea, View } from '@tarojs/components'
-import Taro, { usePullDownRefresh } from '@tarojs/taro'
+import Taro, { useLoad, useDidShow, usePullDownRefresh } from '@tarojs/taro'
 import { apiRequest } from '@/services/api'
 import { usePincoStore } from '@/store/usePincoStore'
-import { CareerAgentTask, CareerWorkspace, WorkspaceJob } from '@/types/pinco'
+import { savedCandidate } from '@/utils/job-search'
+import { CareerAgentTask, CareerWorkspace, WorkspaceJob, MarketBriefing, JobSearchResult, MarketExample } from '@/types/pinco'
 import styles from './index.module.scss'
 import { usePageAnalytics } from '@/hooks/usePageAnalytics'
 
@@ -28,7 +29,15 @@ const interviewDimensionLabels: Record<string, string> = {
   content: '内容', structure: '结构', evidence: '证据', role_fit: '岗位匹配', clarity: '表达清晰', adaptability: '临场应变',
 }
 
+const seekerLabels: Record<string, string> = {
+  interests: '喜欢的活动', drainers: '不喜欢的任务', work_values: '工作取舍',
+  campus_experience: '校园与生活经历', constraints: '求职限制',
+  explored_roles: '探索过的方向', trial_feedback: '职业体验感受',
+}
+type RoleCard = { family: string; name: string; daily: string; tradeoff: string; trial: string; growth?: string; exercise?: string; examples?: string[]; sources: string[] }
+type Catalog = { roles: RoleCard[]; sources: Record<string, { name: string; url: string } & Partial<MarketExample>> }
 const memoryLabels: Record<string, string> = {
+  ...seekerLabels,
   target_role: '目标岗位', years_experience: '工作年限', target_city: '目标城市',
   current_role: '当前岗位', current_company: '当前公司', key_skills: '关键技能',
   salary_expectation: '期望薪资', job_search_stage: '求职阶段', preferred_industry: '目标行业',
@@ -59,9 +68,57 @@ const CareerPage: React.FC = () => {
   const seedConversation = usePincoStore((state) => state.seedConversation)
   const startInterview = usePincoStore((state) => state.startInterview)
   const [workspace, setWorkspace] = useState<CareerWorkspace>(emptyWorkspace)
+  const [catalog, setCatalog] = useState<Catalog | null>(null)
+  const [family, setFamily] = useState('产品')
+  const [memoryKey, setMemoryKey] = useState('')
+  const [memoryValue, setMemoryValue] = useState('')
+  const [reviewBusy, setReviewBusy] = useState(false)
   const [loading, setLoading] = useState(false)
   const [targetRoles, setTargetRoles] = useState('')
-  const [years, setYears] = useState('0')
+  const [years, setYears] = useState('')
+  const [brief, setBrief] = useState<MarketBriefing | null>(null)
+  const [briefError, setBriefError] = useState(false)
+  const [anchor, setAnchor] = useState('')
+  const [selectedJob, setSelectedJob] = useState('')
+  const [completeText, setCompleteText] = useState('')
+  const [editingJD, setEditingJD] = useState('')
+  const requestNo = React.useRef(0)
+  const jump = (to: string) => {
+    setAnchor('')
+    Taro.nextTick(() => setAnchor(to))
+  }
+  useLoad(opts => { if (opts?.job) setSelectedJob(decodeURIComponent(opts.job)) })
+  const refreshBrief = async () => {
+    const n = ++requestNo.current
+    if (!userId) return
+    try {
+      const next = await apiRequest<MarketBriefing>('/api/v1/workspace/briefing?user_id=' + encodeURIComponent(userId))
+      if (n === requestNo.current && userId === usePincoStore.getState().userProfile?.user_id) {
+        setBrief(next)
+        setBriefError(false)
+      }
+    } catch {
+      if (n === requestNo.current) { setBrief(null); setBriefError(true) }
+    }
+  }
+  const saveFromBrief = async (job: JobSearchResult) => {
+    if (!userId || !job.url) return
+    try {
+      const result = await apiRequest<{job: WorkspaceJob}>('/api/v1/workspace/jobs', 'POST', {user_id: userId, ...savedCandidate(job)})
+      setWorkspace(current => ({...current, jobs: [result.job, ...current.jobs.filter(j => j.id !== result.job.id)]}))
+      setSelectedJob(result.job.id)
+      jump('coaching')
+    } catch { Taro.showToast({title: '保存失败，请重试', icon: 'none'}) }
+  }
+  const completeJD = async (job: WorkspaceJob) => {
+    if (!userId || !completeText.trim()) return
+    try {
+      const res = await apiRequest<{job: WorkspaceJob}>('/api/v1/workspace/jobs/' + job.id + '/jd', 'PUT', {user_id: userId, jd_text: completeText})
+      setWorkspace(current => ({...current, jobs: current.jobs.map(j => j.id === job.id ? res.job : j)}))
+      setEditingJD('')
+      setCompleteText('')
+    } catch (err: any) { Taro.showToast({ title: err.message || '补充失败，请重试', icon: 'none' }) }
+  }
   const [cities, setCities] = useState('')
   const [strengths, setStrengths] = useState('')
   const [jobSearchDeadline, setJobSearchDeadline] = useState('')
@@ -100,7 +157,7 @@ const CareerPage: React.FC = () => {
       const data = await apiRequest<CareerWorkspace>(`/api/v1/workspace?user_id=${encodeURIComponent(userId)}`)
       setWorkspace(data)
       setTargetRoles(data.career_profile.target_roles.join('、'))
-      setYears(String(data.career_profile.years_experience || 0))
+      setYears(data.career_profile.years_confirmed || data.career_profile.years_experience ? String(data.career_profile.years_experience) : '')
       setCities(data.career_profile.cities.join('、'))
       setStrengths(data.career_profile.strengths.join('、'))
       setJobSearchDeadline(data.career_profile.job_search_deadline || '')
@@ -111,14 +168,19 @@ const CareerPage: React.FC = () => {
     }
   }
 
-  useEffect(() => { loadWorkspace() }, [userId])
+  useEffect(() => { setBrief(null); setWorkspace(emptyWorkspace); loadWorkspace() }, [userId])
+  useEffect(() => { if (workspace !== emptyWorkspace) refreshBrief() }, [workspace])
+  useDidShow(() => { if (workspace !== emptyWorkspace) refreshBrief() })
+  useEffect(() => {
+    if (selectedJob && workspace.jobs.some(job => job.id === selectedJob)) jump('coaching')
+  }, [selectedJob, workspace.jobs.length])
   usePullDownRefresh(() => loadWorkspace().finally(() => Taro.stopPullDownRefresh()))
 
   const saveProfile = async () => {
     const activeUserId = await ensureUserId()
     if (!activeUserId) return
-    if (!targetRoles.trim()) {
-      Taro.showToast({ title: '请至少填写一个目标岗位', icon: 'none' })
+    if (years.trim() && (!Number.isFinite(Number(years)) || Number(years) < 0 || Number(years) > 50)) {
+      Taro.showToast({ title: '请输入有效工作年限', icon: 'none' })
       return
     }
     try {
@@ -126,6 +188,7 @@ const CareerPage: React.FC = () => {
         user_id: activeUserId,
         target_roles: splitItems(targetRoles),
         years_experience: Number(years) || 0,
+        years_confirmed: !!years.trim(),
         cities: splitItems(cities),
         strengths: splitItems(strengths),
         job_search_deadline: jobSearchDeadline.trim(),
@@ -139,6 +202,39 @@ const CareerPage: React.FC = () => {
     } catch (error: any) {
       Taro.showToast({ title: error?.message || '保存失败', icon: 'none' })
     }
+  }
+
+  const loadCatalog = async () => {
+    try {
+      setCatalog(await apiRequest<Catalog>('/api/v1/careers/catalog', 'GET'))
+    } catch {
+      Taro.showToast({ title: '职业资料暂不可用，点击重试', icon: 'none' })
+    }
+  }
+
+  const reviewMemory = async (key: string, dismiss = false) => {
+    if (!userId || reviewBusy) return
+    setReviewBusy(true)
+    try {
+      const data = await apiRequest<CareerWorkspace>('/api/v1/workspace/memory/review', 'POST', {
+        user_id: userId, key, value: dismiss ? '' : memoryValue.trim(), dismiss,
+      })
+      setWorkspace(data)
+      setMemoryKey('')
+      setMemoryValue('')
+      Taro.showToast({ title: dismiss ? '已忽略' : '已更新跨对话记忆', icon: 'none' })
+    } catch (error: any) {
+      Taro.showToast({ title: error?.message || '更新失败，请重试', icon: 'none' })
+    } finally { setReviewBusy(false) }
+  }
+
+  const tryRole = async (role?: RoleCard) => {
+    const prompt = role
+      ? '我想做一次职业体验，方向是' + role.name + '。任务：' + role.trial + ' 请给我少量模拟材料，让我自己先做。等我回答再反馈，并了解我的感受。'
+      : '我想做职业探索，还不知道自己适合什么。请先从我做过的具体小事聊起，每次只问一个好回答的问题，再一起比较可能方向。'
+    openConversation('general', '探索职业方向')
+    await Taro.switchTab({ url: '/pages/conversation/index' })
+    await seedConversation('general', prompt, role?.name || '从一次经历开始')
   }
 
   const forgetMemory = async (key: string) => {
@@ -159,11 +255,12 @@ const CareerPage: React.FC = () => {
       setWorkspace((current) => ({
         ...current,
         career_memory: response.career_memory,
+        memory_proposals: response.memory_proposals,
         career_profile: response.career_profile,
         conversation_profile: response.conversation_profile || current.conversation_profile,
       }))
       setTargetRoles(response.career_profile.target_roles.join('、'))
-      setYears(String(response.career_profile.years_experience || 0))
+      setYears(response.career_profile.years_confirmed || response.career_profile.years_experience ? String(response.career_profile.years_experience) : '')
       setCities(response.career_profile.cities.join('、'))
       setStrengths(response.career_profile.strengths.join('、'))
       Taro.showToast({ title: response.removed ? '已忘记这条信息' : '这条信息已不存在', icon: 'none' })
@@ -412,13 +509,83 @@ const CareerPage: React.FC = () => {
     ...sortedAgentTasks.filter((task) => task.status === 'completed').slice(0, 3),
   ]
 
+  const displayedJobs = [...workspace.jobs].sort((a,b) => Number(b.id === selectedJob) - Number(a.id === selectedJob))
   return (
-    <ScrollView className={styles.page} scrollY>
+    <ScrollView className={styles.page} scrollY scrollIntoView={anchor}>
       <View className={styles.hero}>
-        <Text className={styles.heroTitle}>求职证据库</Text>
-        <Text className={styles.heroDesc}>先存真实事实，再让 AI 为不同 JD 重组表达。没有证据的内容会标成缺口，不会替你编经历。</Text>
+        <Text className={styles.heroTitle}>我的求职进展</Text>
+        <Text className={styles.heroDesc}>从第一份工作到下一次成长。选一个方向，看市场需要什么，再用你的经历练习。</Text>
+        <View className={styles.steps}>
+          <Text onClick={() => { jump('explore'); if (!catalog) loadCatalog() }}>职业探索</Text>
+          <Text onClick={() => Taro.navigateTo({url: '/pages/job-search/index'})}>岗位匹配</Text>
+          <Text onClick={() => jump('coaching')}>岗位辅导</Text>
+        </View>
       </View>
-
+      <View className={styles.card}>
+        <Text className={styles.title}>你的下一步</Text>
+        {brief && <View className={styles.secondaryButton} onClick={async () => {
+          try {
+            await apiRequest('/api/v1/workspace/briefing', 'POST', {user_id: userId, watch: brief.watch === false})
+            await refreshBrief()
+          } catch { Taro.showToast({title: '更新失败，请重试', icon: 'none'}) }
+        }}><Text>{brief.watch === false ? '开启会话内岗位与进度提醒' : '关闭会话内岗位与进度提醒'}</Text></View>}
+        <Text className={styles.desc}>只在小程序内显示。手动设置的到期提醒单独保留。</Text>
+        {briefError && <Text className={styles.taskFailure} onClick={refreshBrief}>未能获取岗位动态，点击重试</Text>}
+        {brief?.next && <View className={styles.next} onClick={() => { setSelectedJob(brief.next!.job_id); jump('coaching') }}>
+          <Text className={styles.itemTitle}>{brief.next.title} · {jobStatuses.find(s => s[0] === brief.next?.status)?.[1]}</Text>
+          <Text className={styles.itemText}>{brief.next.conflicts[0] || brief.next.exercise}</Text>
+          <Text className={styles.taskStep}>继续这个岗位 →</Text>
+        </View>}
+        {brief && <Text className={styles.desc}>你记录过的岗位 · 投递 {brief.progress.applied}　面试 {brief.progress.interview}　Offer {brief.progress.offer}　未通过 {brief.progress.rejected}</Text>}
+        {brief && brief.roles.length === 0 && <Text className={styles.itemText}>还没定目标，可以先试做一项任务。保存方向后，每次打开都会按你的条件查找机会。</Text>}
+        {brief && brief.roles.length > 0 && <View>
+          <Text className={styles.itemTitle}>{brief.roles.join('、')} · {brief.cities || '不限城市'}</Text>
+          <Text className={styles.desc}>近 48 小时索引里有 {brief.sample_size} 条相关详情。以下为样本提及次数，不能代表整个市场或硬性要求。</Text>
+          <View className={styles.signals}>{brief.signals.map(x => <Text key={x.term}>{x.term} · {x.count}</Text>)}</View>
+          {brief.candidates.map(job => <View key={job.url} className={styles.item}>
+            <Text className={styles.itemTitle}>{job.title}</Text>
+            <Text className={styles.desc}>{job.company} · {job.location} · {job.retrieved_at?.slice(0,10)} · 在招待核</Text>
+            <Text className={styles.itemText}>{job.summary}</Text>
+            {!!job.assessment?.evidence_links.length && <Text className={styles.taskStep}>你的经历也提到 {job.assessment.evidence_links.map(x => x.term).join('、')}</Text>}
+            {!!job.assessment?.check.length && <Text className={styles.taskNotice}>需核实 · {job.assessment.check.join('；')}</Text>}
+            {job.url && <Text className={styles.taskStep} onClick={() => Taro.setClipboardData({ data: job.url! })}>复制原始岗位链接</Text>}
+            <View className={styles.secondaryButton} onClick={() => saveFromBrief(job)}><Text>保存并进入岗位辅导</Text></View>
+          </View>)}
+          {!brief.candidates.length && <Text className={styles.itemText}>暂无新的可推荐详情，可调整方向或补充你自己的岗位。</Text>}
+          {brief.examples.map(ex => <View className={styles.item} key={ex.url} onClick={() => Taro.setClipboardData({data: ex.url})}>
+            <Text className={styles.itemTitle}>社招案例 · {ex.title}</Text>
+            <Text className={styles.itemText}>{ex.company} · {ex.location} · {ex.requirements}</Text>
+            <Text className={styles.desc}>仅供对照，点击复制原始链接</Text>
+          </View>)}
+        </View>}
+        <View className={styles.secondaryButton} onClick={() => jump('profile')}><Text>设置方向、城市和经验 →</Text></View>
+      </View>
+      <View id="explore" className={styles.card}>
+        <Text className={styles.title}>职业探索 · AI 方向体验</Text>
+        <Text className={styles.desc}>不需要实习经历。这里展示典型任务，不代表公司正在招人。</Text>
+        <View className={styles.button} onClick={() => tryRole()}><Text>还没方向，从我的经历聊起</Text></View>
+        {!catalog && <View className={styles.secondaryButton} onClick={loadCatalog}><Text>看产品、运营、算法和研发岗位</Text></View>}
+        {catalog && <View className={styles.statusRow}>
+          {['产品', '运营', '算法', '研发'].map(f => <View key={f} className={styles.secondaryButton} onClick={() => setFamily(f)}><Text>{family === f ? '✓ ' : ''}{f}</Text></View>)}
+        </View>}
+        {catalog?.roles.filter(r => r.family === family).map(role => (
+          <View key={role.name} className={styles.item}>
+            <Text className={styles.itemTitle}>{role.name}</Text>
+            <Text className={styles.itemText}>{role.daily}</Text>
+            <Text className={styles.desc}>{role.tradeoff}</Text>
+            {role.growth && <Text className={styles.itemText}>成长方向 · {role.growth}。{role.exercise}</Text>}
+            {role.examples?.map(id => <Text key={id} className={styles.itemText} onClick={() => Taro.setClipboardData({data: catalog.sources[id].url})}>
+              社招案例 · {catalog.sources[id].name} · {catalog.sources[id].requirements}（点此复制来源）
+            </Text>)}
+            <Text className={styles.itemText}>试一试 · {role.trial}</Text>
+            <View className={styles.secondaryButton} onClick={() => tryRole(role)}><Text>开始模拟任务</Text></View>
+            <View className={styles.secondaryButton} onClick={() => Taro.navigateTo({ url: '/pages/job-search/index?q=' + encodeURIComponent(role.name) })}><Text>查看相关招聘</Text></View>
+            {role.sources.map(id => <View key={id} onClick={() => Taro.setClipboardData({ data: catalog.sources[id].url })}>
+              <Text className={styles.desc}>复制来源 · {catalog.sources[id].name}</Text>
+            </View>)}
+          </View>
+        ))}
+      </View>
       <View className={styles.card}>
         <Text className={styles.title}>求职 Agent 任务</Text>
         <Text className={styles.desc}>计划、执行进度和待补信息会保存在这里；离开页面后也可以继续。</Text>
@@ -458,10 +625,10 @@ const CareerPage: React.FC = () => {
         })}
       </View>
 
-      <View className={styles.card}>
+      <View id="profile" className={styles.card}>
         <Text className={styles.title}>目标画像</Text>
-        <Textarea className={styles.input} value={targetRoles} onInput={(e) => setTargetRoles(e.detail.value)} placeholder="目标岗位，用逗号分隔" autoHeight />
-        <Textarea className={styles.input} value={years} onInput={(e) => setYears(e.detail.value)} placeholder="工作年限，如 2.5" autoHeight />
+        <Textarea className={styles.input} value={targetRoles} onInput={(e) => setTargetRoles(e.detail.value)} placeholder="目标岗位可暂不填，多个方向用逗号分隔" autoHeight />
+        <Textarea className={styles.input} value={years} onInput={(e) => setYears(e.detail.value)} placeholder="工作年限，0 表示应届，留空表示未知" autoHeight />
         <Textarea className={styles.input} value={cities} onInput={(e) => setCities(e.detail.value)} placeholder="目标城市" autoHeight />
         <Textarea className={styles.input} value={strengths} onInput={(e) => setStrengths(e.detail.value)} placeholder="已验证的优势/技能" autoHeight />
         <Textarea className={styles.input} value={jobSearchDeadline} onInput={(e) => setJobSearchDeadline(e.detail.value)} placeholder="希望多久进入下一轮/拿到 Offer，例如：30 天内" maxlength={40} autoHeight />
@@ -471,6 +638,34 @@ const CareerPage: React.FC = () => {
       <View className={styles.card}>
         <Text className={styles.title}>学姐记住的职业信息</Text>
         <Text className={styles.desc}>只保存求职有用的非敏感信息。你可以随时查看和删除；目标画像是更高优先级的明确设置。</Text>
+        <Text className={styles.desc}>以下待确认内容不会用于新对话。保存后可跨对话使用，修改会替换同一项。忘记不会删除聊天原文。</Text>
+        {Object.entries(workspace.memory_proposals || {}).map(([key, proposal]) => (
+          <View key={key} className={styles.item}>
+            <Text className={styles.itemTitle}>待确认 · {memoryLabels[key]}</Text>
+            <Text className={styles.itemText}>{proposal.value}</Text>
+            {workspace.career_memory?.[key] && <Text className={styles.desc}>原记录：{workspace.career_memory[key].value}</Text>}
+            <View className={styles.statusRow}>
+              <View className={styles.secondaryButton} onClick={() => { setMemoryKey(key); setMemoryValue(proposal.value) }}><Text>核对原话</Text></View>
+              <View className={styles.secondaryButton} onClick={() => reviewMemory(key, true)}><Text>忽略</Text></View>
+            </View>
+          </View>
+        ))}
+        <View className={styles.secondaryButton} onClick={async () => {
+          const keys = Object.keys(seekerLabels)
+          try {
+            const { tapIndex } = await Taro.showActionSheet({ itemList: keys.slice(0, 5).map(k => seekerLabels[k]).concat('探索与体验') })
+            let idx = tapIndex
+            if (idx === 5) idx += (await Taro.showActionSheet({ itemList: keys.slice(5).map(k => seekerLabels[k]) })).tapIndex
+            setMemoryKey(keys[idx])
+            setMemoryValue(workspace.career_memory?.[keys[idx]]?.value || '')
+          } catch { /* user closed selection */ }
+        }}><Text>添加或修改偏好与经历</Text></View>
+        {!!memoryKey && <View className={styles.item}>
+          <Text className={styles.itemTitle}>{memoryLabels[memoryKey]}</Text>
+          <Textarea autoHeight maxlength={180} className={styles.input} value={memoryValue} onInput={e => setMemoryValue(e.detail.value)} placeholder="仅填写职业信息，避免个人隐私" />
+          <View className={styles.button} onClick={() => reviewMemory(memoryKey)}><Text>确认用于后续对话</Text></View>
+          <View className={styles.secondaryButton} onClick={() => { setMemoryKey(''); setMemoryValue('') }}><Text>取消</Text></View>
+        </View>}
         {Object.keys(workspace.career_memory || {}).length === 0 && <Text className={styles.itemText}>目前还没有职业记忆。</Text>}
         {Object.entries(workspace.career_memory || {}).map(([key, item]) => (
           <View key={key} className={styles.item}>
@@ -526,7 +721,8 @@ const CareerPage: React.FC = () => {
       )}
 
       <View className={styles.card}>
-        <Text className={styles.title}>添加一条真实证据</Text>
+        <Text className={styles.title}>求职证据库 · 添加一条真实证据</Text>
+        <Text className={styles.desc}>只使用你确认过的项目或校园经历。模拟任务只用于练习，Pinco 不会替你编经历。</Text>
         <Text className={styles.desc}>用简化 STAR 记录，结果不知道数字可以留空，不能猜。</Text>
         <Textarea className={styles.input} value={evidenceTitle} onInput={(e) => setEvidenceTitle(e.detail.value)} placeholder="证据标题：例如独立推动推荐页改版" autoHeight />
         <Textarea className={styles.input} value={evidenceSituation} onInput={(e) => setEvidenceSituation(e.detail.value)} placeholder="当时背景/目标" autoHeight />
@@ -557,17 +753,27 @@ const CareerPage: React.FC = () => {
         ))}
       </View>
 
-      <View className={styles.card}>
-        <Text className={styles.title}>岗位与定制材料</Text>
+      <View id="coaching" className={styles.card}>
+        <Text className={styles.title}>岗位辅导 · 岗位与定制材料</Text>
         <Textarea className={styles.input} value={jobCompany} onInput={(e) => setJobCompany(e.detail.value)} placeholder="公司" autoHeight />
         <Textarea className={styles.input} value={jobTitle} onInput={(e) => setJobTitle(e.detail.value)} placeholder="岗位" autoHeight />
         <Textarea className={styles.input} value={jobJd} onInput={(e) => setJobJd(e.detail.value)} placeholder="粘贴完整 JD" maxlength={10000} autoHeight />
         <View className={styles.button} onClick={addJob}><Text>加入岗位工作区</Text></View>
-        {workspace.jobs.map((job) => (
+        {displayedJobs.map((job) => (
           <View key={job.id} className={styles.item}>
             <Text className={styles.itemTitle}>{job.company} · {job.title}</Text>
-            <Text className={styles.itemText}>状态：{job.status} · 来源：{job.source}</Text>
-            {job.source_url && <Text className={styles.itemText}>原始链接已保存 · 检索时间：{job.source_checked_at || job.created_at}（不保证岗位仍在招聘，请投递前打开确认）</Text>}
+            <Text className={styles.itemText}>状态：{jobStatuses.find(x => x[0] === job.status)?.[1]} · 来源：{job.source}</Text>
+            {job.source_url && <Text className={styles.taskStep} onClick={() => Taro.setClipboardData({ data: job.source_url! })}>复制原始链接 · {job.source_checked_at?.slice(0,10) || '时间未知'} · 在招待核</Text>}
+            {job.summary && <Text className={styles.itemText}>来源摘要 · {job.summary}</Text>}
+            {job.salary_range && <Text className={styles.itemText}>薪酬 · {job.salary_range}</Text>}
+            {!!job.outcomes?.length && <Text className={styles.itemText}>{job.outcomes.map(e => jobStatuses.find(x => x[0] === e.status)?.[1]).join(' → ')}</Text>}
+            {(!job.jd_text || (!!job.source_url && job.jd_kind !== 'user_text')) && <View>
+              <Text className={styles.taskNotice}>请核对岗位原文。摘要仅供初筛，补全后可生成材料和练习。</Text>
+              {editingJD !== job.id ? <View className={styles.secondaryButton} onClick={() => {setEditingJD(job.id);setCompleteText('')}}><Text>补充完整 JD</Text></View> : <View>
+                <Textarea className={styles.input} value={completeText} onInput={e => setCompleteText(e.detail.value)} maxlength={12000} placeholder="粘贴职位描述和任职要求" autoHeight />
+                <View className={styles.button} onClick={() => completeJD(job)}><Text>确认原文</Text></View>
+              </View>}
+            </View>}
             <ScrollView className={styles.statusScroller} scrollX>
               <View className={styles.statusRow}>
                 {jobStatuses.map(([status, label]) => (
@@ -575,14 +781,16 @@ const CareerPage: React.FC = () => {
                 ))}
               </View>
             </ScrollView>
+            {!!job.jd_text && (!job.source_url || job.jd_kind === 'user_text') && <View>
             <View className={styles.secondaryButton} onClick={() => generateMaterials(job)}><Text>{generatingJobId === job.id ? '生成中...' : '用证据生成定制材料'}</Text></View>
             <View className={styles.secondaryButton} onClick={() => practiceAgain(job.title, job)}><Text>围绕这个岗位练10分钟</Text></View>
+            </View>}
             {job.materials?.match_summary && <Text className={styles.materialText}>匹配判断：{job.materials.match_summary}</Text>}
             {job.materials?.fit_decision && <Text className={styles.itemTitle}>投递建议：{job.materials.fit_decision === 'GO' ? '建议投递' : job.materials.fit_decision === 'MAYBE' ? '补关键证据后再投' : '暂不建议投递'}</Text>}
             {(job.materials?.fit_reasons || []).map((reason: string, index: number) => <Text key={`fit-${index}`} className={styles.materialText}>判断依据：{reason}</Text>)}
             {(job.materials?.resume_bullets || []).map((bullet: string, index: number) => <Text key={index} className={styles.materialText}>• {bullet}</Text>)}
             {job.materials?.outreach_message && <Text className={styles.materialText}>投递话术：{job.materials.outreach_message}</Text>}
-            {(job.materials?.gaps || []).length > 0 && <Text className={styles.materialText}>待补证据：{job.materials.gaps.join('、')}</Text>}
+            {(job.materials?.gaps || []).length > 0 && <Text className={styles.materialText}>待补证据：{job.materials?.gaps?.join('、')}</Text>}
             {job.materials?.match_summary && editingJobId !== job.id && (
               <View className={styles.statusRow}>
                 <View className={styles.secondaryButton} onClick={() => beginEditMaterials(job)}><Text>审阅并修改</Text></View>

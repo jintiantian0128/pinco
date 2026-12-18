@@ -51,6 +51,27 @@ for file in \
   backend/Dockerfile \
   backend/admin_console.html \
   backend/career_taxonomy.py \
+  backend/ai_careers.json \
+  backend/career_cases.json \
+  backend/market_seed.json \
+  backend/community_seed.py \
+  backend/expert_knowledge.py \
+  backend/seeker.py \
+  backend/experience.py \
+  backend/market.py \
+  backend/career_service.py \
+  backend/career_loop.py \
+  backend/refresh_jobs.py \
+  backend/daily_market.py \
+  backend/test_experience.py \
+  backend/test_seeker_market.py \
+  backend/test_career_service.py \
+  pinco-miniapp/chat-turn.test.mjs \
+  pinco-miniapp/career-entry.test.mjs \
+  docs/CHAT_RELEASE_CHECKLIST.md \
+  docs/SEEKER_MARKET.md \
+  .github/workflows/verify-miniapp-chat.yml \
+  .github/workflows/refresh-career-market.yml \
   backend/main.py \
   backend/requirements-local-asr.txt \
   backend/requirements.txt \

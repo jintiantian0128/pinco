@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { ScrollView, Text, Textarea, View } from '@tarojs/components'
+import { Text, Textarea, View } from '@tarojs/components'
 import Taro, { useShareAppMessage } from '@tarojs/taro'
 import styles from './index.module.scss'
 import { usePageAnalytics } from '@/hooks/usePageAnalytics'

@@ -178,7 +178,7 @@ export const searchJobs = async (payload: { query: string; city?: string; limit?
   return apiRequest<JobSearchResponse>('/api/v1/jobs/search', 'POST', payload)
 }
 
-export const searchJobsByPlatform = async (payload: { query: string; city?: string; platforms?: string; limit?: number }) => {
+export const searchJobsByPlatform = async (payload: { years_experience?: number; ignore_profile_years?: boolean; user_id?: string; query: string; refresh?: boolean; city?: string; platforms?: string; limit?: number }) => {
   return apiRequest<JobSearchResponse>('/api/v1/jobs/search', 'POST', payload)
 }
 
