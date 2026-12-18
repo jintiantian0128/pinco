@@ -13,7 +13,7 @@ const composerSource = ts.createSourceFile('conversation.tsx', src('./src/pages/
 const composerHandlers = new Map()
 const testedComposerHandlers = [
   'handleSend', 'syncComposerFinalValue', 'updateDraft', 'mirrorDraft', 'syncDraftEditMode',
-  'switchComposerDraft', 'handleSelectAllDraft',
+  'switchComposerDraft', 'handleSelectAllDraft', 'openDraftTools', 'closeDraftTools', 'applyDraftTools',
 ]
 function findComposerHandlers(node) {
   if (ts.isVariableDeclaration(node) && testedComposerHandlers.includes(node.name.getText(composerSource))) {
@@ -22,7 +22,9 @@ function findComposerHandlers(node) {
   ts.forEachChild(node, findComposerHandlers)
 }
 findComposerHandlers(composerSource)
-const composerCode = transpile([...composerHandlers.values()].map((source) => `const ${source}`).join('\n') + '\nObject.assign(exports, {handleSend, sync: syncComposerFinalValue, updateDraft, switchComposerDraft, handleSelectAllDraft})')
+const composerCode = transpile([...composerHandlers.values()].map((source) => `const ${source}`).join('\n') + '\nObject.assign(exports, {handleSend, sync: syncComposerFinalValue, updateDraft, switchComposerDraft, handleSelectAllDraft, openDraftTools, closeDraftTools, applyDraftTools})')
+const clipboardHelpers = {}
+vm.runInNewContext(transpile(src('./src/utils/draft-text-selection.ts')), { exports: clipboardHelpers })
 const deferred = () => {
   let resolve
   const promise = new Promise((done) => { resolve = done })
@@ -86,11 +88,13 @@ function composer(store, initialValue = store.getState().composerDrafts[store.ge
   const draftRef = { current: initialValue }, draftRevisionRef = { current: 0 }
   const editorCommandId = { current: 0 }, draftCaretRef = { current: { start: 0, end: 0 } }
   const editingMessageIdRef = { current: store.getState().composerDrafts[editorConversationId.current]?.editingMessageId || null }
+  const draftToolRef = {current: null}
   const commands = []
   const exports = {}
   vm.runInNewContext(composerCode, {
     exports, usePincoStore: store, draftRef, draftRevisionRef, editorCommandId,
-    editorConversationId, editingMessageIdRef, setEditingMessageId() {},
+    editorConversationId, editingMessageIdRef, setEditingMessageId() {}, draftToolRef, setDraftToolSnapshot() {},
+    Taro: {showToast() {}},
     setDraft() {}, setEditorCommand: (command) => commands.push(command), draftCaretRef,
     editAndResendMessage: (...args) => store.getState().editAndResendMessage(...args),
     sendMessage: (...args) => store.getState().sendMessage(...args),
@@ -102,6 +106,9 @@ function composer(store, initialValue = store.getState().composerDrafts[store.ge
     edit: (value, cursor) => exports.sync({ detail: { value, cursor, commandId: editorCommandId.current } }, true),
     selection: (selectionStart, selectionEnd) => exports.sync({ detail: { selectionStart, selectionEnd, commandId: editorCommandId.current } }),
     selectAll: exports.handleSelectAllDraft,
+    openTools: () => { exports.openDraftTools(); return draftToolRef.current },
+    closeTools: exports.closeDraftTools,
+    applyTools: exports.applyDraftTools,
     navigate: (sessionId) => {
       if (!store.getState().flushComposerDrafts()) return false
       if (sessionId) store.getState().switchToConversation(sessionId)
@@ -449,4 +456,51 @@ test('discard a draft-only conversation locally, and clearing all history drops 
   assert.deepEqual(h.apiCalls.map(({ path }) => path), ['/api/v1/account/messages/clear'])
   assert.equal(h.stored.has('pinco_composer_drafts_v1'), false)
   assert.equal(Object.keys(h.getState().composerDrafts).length, 0)
+})
+
+test('explicit selection copies exactly, cuts only after writing, and pasted multiline text replaces just the selected range', async () => {
+  const { runDraftClipboardAction, draftCharacterOffsets, draftRangeIndexes } = clipboardHelpers
+  const value = '甲🧑‍💻乙\n丙'
+  const end = '甲🧑‍💻'.length
+  assert.deepEqual(Array.from(draftCharacterOffsets(value)), [0, 1, end, end + 1, end + 2, end + 3])
+  assert.equal(draftRangeIndexes(draftCharacterOffsets(value), { start: 1, end }).end, 2)
+  const range = {start: 1, end}
+  const writes = []
+  const clipboard = { write: async (text) => { writes.push(text) }, read: async () => '第一行\n第二行' }
+  assert.equal(await runDraftClipboardAction('copy', value, range, clipboard), null)
+  assert.equal(writes[0], '🧑‍💻')
+  const cut = await runDraftClipboardAction('cut', value, range, clipboard)
+  assert.equal(cut.value, '甲乙\n丙')
+  assert.equal(cut.cursor, 1)
+  assert.equal(writes[1], '🧑‍💻')
+  const pasted = await runDraftClipboardAction('paste', value, range, clipboard)
+  assert.equal(pasted.value, '甲第一行\n第二行乙\n丙')
+  await assert.rejects(runDraftClipboardAction('cut', value, range, { write: async () => { throw Error('denied') } }), /denied/)
+  assert.equal(await runDraftClipboardAction('paste', value, range, { read: async () => '' }), null)
+  const full = '甲'.repeat(5998) + '乙'
+  const oversized = await runDraftClipboardAction('paste', full, {start: 5998, end: 5998}, { read: async () => '😊丙' })
+  assert.equal(oversized.value, full)
+  assert.equal(oversized.clipped, true)
+})
+
+test('clipboard results cannot overwrite a newer draft, reopen a dismissed editor, or affect another conversation', async () => {
+  const h = harness()
+  const ui = composer(h, '草稿原文')
+  const first = ui.openTools()
+  ui.edit('草稿新文字', 5)
+  assert.equal(ui.applyTools(first, '旧剪贴结果', 5), false)
+  assert.equal(ui.value(), '草稿新文字')
+  const dismissed = ui.openTools()
+  ui.closeTools()
+  assert.equal(ui.applyTools(dismissed, '关闭后返回', 5), false)
+  const opening = ui.openTools()
+  await ui.handleSend()
+  assert.equal(h.chatCalls.length, 0)
+  assert.equal(ui.applyTools(opening, '正常粘贴', 4), true)
+  assert.equal(ui.value(), '正常粘贴')
+  assert.equal(ui.cursor().start, 4)
+  const switched = ui.openTools()
+  ui.navigate()
+  assert.equal(ui.applyTools(switched, '其他会话', 4), false)
+  assert.equal(ui.value(), '')
 })

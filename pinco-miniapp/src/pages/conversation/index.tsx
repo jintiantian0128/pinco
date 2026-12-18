@@ -10,10 +10,12 @@ import { trackProductEvent } from '@/services/analytics'
 import { usePageAnalytics } from '@/hooks/usePageAnalytics'
 import { buildConversationTitle } from '@/utils/format'
 import { buildJobSearchPrompt } from '@/utils/job-search'
+import { DraftTextTools } from './DraftTextTools'
 
 type ChatAction = { label: string; prompt?: string; kind?: 'prompt' | 'resume' | 'jd' | 'interview' | 'progress' | 'bind' | 'review' | 'search' | 'evidence_new' | 'evidence_direction' | 'target_job' }
 
 type EditorRange = { start: number; end: number }
+type DraftToolSnapshot = { value: string; range: EditorRange; conversationId: string; revision: number }
 type EditorCommand = EditorRange & { id: number; value: string; focus: boolean }
 type EditorEvent = { detail: { commandId: number; value?: string; cursor?: number; selectionStart?: number; selectionEnd?: number } }
 type EditorProps = { id: string; command: EditorCommand; onDraftedit: (event: EditorEvent) => void; onDraftfinal: (event: EditorEvent) => void; onDraftconfirm: (event: EditorEvent) => void; onDraftselection: (event: EditorEvent) => void }
@@ -139,6 +141,8 @@ const ConversationPage: React.FC = () => {
   const draftRef = useRef(draft)
   const draftRevisionRef = useRef(0)
   const draftCaretRef = useRef({ start: draft.length, end: draft.length })
+  const [draftToolSnapshot, setDraftToolSnapshot] = useState<DraftToolSnapshot | null>(null)
+  const draftToolRef = useRef<DraftToolSnapshot | null>(null)
   const [editingMessageId, setEditingMessageId] = useState(initialDraft?.editingMessageId || null)
   const editingMessageIdRef = useRef(editingMessageId)
   const editorCommandId = useRef(1)
@@ -158,6 +162,32 @@ const ConversationPage: React.FC = () => {
     draftCaretRef.current = caret
     setEditorCommand({ id: ++editorCommandId.current, value, focus, ...caret })
     return value
+  }
+  const closeDraftTools = () => {
+    draftToolRef.current = null
+    setDraftToolSnapshot(null)
+  }
+  const openDraftTools = () => {
+    if (usePincoStore.getState().conversationId !== editorConversationId.current) return
+    const snapshot = {
+      value: draftRef.current, range: { ...draftCaretRef.current },
+      conversationId: editorConversationId.current, revision: draftRevisionRef.current,
+    }
+    draftToolRef.current = snapshot
+    setDraftToolSnapshot(snapshot)
+  }
+  const applyDraftTools = (snapshot: DraftToolSnapshot, next: string, cursor: number) => {
+    if (draftToolRef.current !== snapshot) return false
+    if (usePincoStore.getState().conversationId !== snapshot.conversationId
+      || draftRevisionRef.current !== snapshot.revision) {
+      closeDraftTools()
+      Taro.showToast({ title: '草稿已变化，请重新选择文字', icon: 'none' })
+      return false
+    }
+    updateDraft(next, false, { start: cursor, end: cursor })
+    usePincoStore.getState().flushComposerDrafts()
+    closeDraftTools()
+    return true
   }
   const [shareLinkBusy, setShareLinkBusy] = useState(false)
   const [isRecording, setIsRecording] = useState(false)
@@ -237,6 +267,7 @@ const ConversationPage: React.FC = () => {
   const switchComposerDraft = () => {
     const state = usePincoStore.getState()
     if (editorConversationId.current === state.conversationId) return
+    closeDraftTools()
     const restored = state.composerDrafts[state.conversationId]
     const restoredEditId = restored?.editingMessageId && state.messages.some((item) =>
       item.role === 'user' && item.id === restored.editingMessageId) ? restored.editingMessageId : null
@@ -609,6 +640,7 @@ const ConversationPage: React.FC = () => {
   }
 
   const handleSend = async (event?: EditorEvent) => {
+    if (draftToolRef.current) return
     if (event) {
       if (event.detail.commandId !== editorCommandId.current) return
       syncComposerFinalValue(event)
@@ -976,6 +1008,7 @@ const ConversationPage: React.FC = () => {
   })
 
   useDidHide(() => {
+    closeDraftTools()
     usePincoStore.getState().flushComposerDrafts()
     // Tab 页切换只会触发 hide，不会卸载组件。若不在这里停止，录音会在
     // 学社/专家/我的页面后台继续，用户回到会话后就会看到一个失联的录音态。
@@ -1458,7 +1491,7 @@ const ConversationPage: React.FC = () => {
       return '仅当你主动选择文件时，Pinco 才会读取所选的 PDF 或 DOCX，用于简历诊断。'
     }
     if (referrer.includes('clipboard')) {
-      return '仅当你主动点击“复制”时，Pinco 才会使用剪贴板，用于复制会话内容。'
+      return '仅当你主动点击复制、剪切或粘贴时，Pinco 才会使用剪贴板。粘贴的文字先进入本机草稿，不会自动发送。'
     }
     return 'Pinco 只会在你主动触发当前功能时使用所需信息，并且仅用于完成本次操作。'
   }, [privacyReferrer])
@@ -2124,6 +2157,11 @@ const ConversationPage: React.FC = () => {
         </View>
       )}
 
+      {draftToolSnapshot && (
+        <DraftTextTools value={draftToolSnapshot.value} initialRange={draftToolSnapshot.range}
+          onClose={closeDraftTools} onApply={(value, cursor) => applyDraftTools(draftToolSnapshot, value, cursor)} />
+      )}
+
       {selectionMessage && (
         <View className={styles.textSelectionOverlay} onClick={() => setSelectionMessage(null)}>
           <View className={styles.textSelectionPanel} onClick={(event) => event.stopPropagation()}>
@@ -2178,14 +2216,15 @@ const ConversationPage: React.FC = () => {
       </View>
 
       <View className={styles.footer}>
-        {editingMessageId && (
-          <View className={styles.draftTools}>
-            <Text className={styles.draftCount}>正在编辑上一条消息</Text>
-            <View className={styles.selectAllButton} onClick={() => { editingMessageIdRef.current = null; updateDraft(''); syncDraftEditMode(null) }}><Text>取消编辑</Text></View>
-            <View className={styles.selectAllButton} onClick={handleSelectAllDraft}><Text>全选输入内容</Text></View>
-            <Text className={styles.draftCount}>{draft.length}/6000</Text>
-          </View>
-        )}
+        <View className={styles.draftTools}>
+          {editingMessageId && (
+            <>
+              <Text className={styles.draftCount}>正在编辑上一条消息</Text>
+              <View className={styles.selectAllButton} onClick={() => { editingMessageIdRef.current = null; updateDraft(''); syncDraftEditMode(null) }}><Text>取消编辑</Text></View>
+            </>
+          )}
+          <Button id='chat-text-edit' className={styles.draftToolsEntry} onClick={openDraftTools}>文字编辑</Button>
+        </View>
         <View className={styles.inputWrap}>
           <View id='chat-tools' className={styles.attachButton} onClick={() => setShowActionMenu(true)}>
             <Text>+</Text>
