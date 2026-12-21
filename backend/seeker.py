@@ -62,12 +62,19 @@ def safe_value(value):
     return 1 < len(value) <= 180 and not SENSITIVE.search(value)
 
 
+PROGRESS_REFUSAL = re.compile(
+    r"(?:^|[，,。；;！？!?\n])\s*(?:但(?:是)?|不过)?(?:请)?(?:不要|别|不用|不许)(?:记录|保存)(?:我的)?求职进度"
+    r"(?=\s*(?:$|[。；;！？!?\n]))")
+
+
 def remember(user, update, text, timestamp):
     """Reject ungrounded proposals and never let a model replace explicit profile settings."""
     key, value = update["key"], update["value"].strip()
     facts = user.setdefault("career_memory", {})
     old = facts.get(key, {})
-    if re.search(r"别记|不要记|不要保存|不保存|别保存|不许记|不用记|不想.{0,3}记住", text):
+    # Only exempt an isolated refusal about progress with an explicit memory request.
+    consent_text = PROGRESS_REFUSAL.sub("", text) if re.search(r"(?:帮我|请|给我)记住|^记住", text) else text
+    if re.search(r"(?:别|不要|不许|不用)(?:记|保存)|不保存|不想.{0,3}记住", consent_text):
         return
     source = "conversation"
     if key in LABELS:

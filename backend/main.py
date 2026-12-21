@@ -3582,6 +3582,8 @@ def persist_chat_turn(
             user.pop("active_agent_task", None)
         elif active_agent_task:
             user["active_agent_task"] = deepcopy(active_agent_task)
+        if seeker.PROGRESS_REFUSAL.search(user_text):
+            progress_suggestion = None
         accepted_progress = progress_suggestion
         if progress_suggestion:
             signature_source = "|".join([
