@@ -17,6 +17,10 @@
     #jobsQuery{flex:1;min-width:160px}#jobsState{width:auto;font:inherit}#market .btn{padding:9px 13px;font-size:14px;text-decoration:none}
     #jobsList{margin-top:16px;overflow-wrap:anywhere}#market label{min-width:0}#market textarea{font:inherit;font-size:14px;line-height:1.55;resize:vertical}
     #market .chip{white-space:nowrap}#market .notice:empty{display:none}
+    .skillsGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:8px;align-items:start}
+    .skill{border:1px solid #e5e0ed;border-radius:14px;padding:14px;overflow-wrap:anywhere;margin:6px 0}
+    .skill summary{cursor:pointer;font-weight:650}.skill textarea{width:100%;font:inherit;line-height:1.6;margin:14px 0;padding:10px;border-radius:10px;border:1px solid #ccc;resize:vertical}
+    .skill li{font-size:14px;line-height:1.85}.skill ol{padding-left:20px}#skills h3{margin:22px 0 10px}#skills .meta{line-height:1.7}
   </style>
 </head>
 <body>
@@ -44,6 +48,7 @@
         <button class="tab" data-tab="market">岗位管理</button>
         <button class="tab" data-tab="reports">内容治理</button>
         <button class="tab" data-tab="notifications">预约通知</button>
+        <button class="tab" data-tab="skills">职业技能与任务</button>
         <button class="tab" data-tab="metrics">PMF 数据</button>
         <button class="tab" data-tab="events">用户行为</button>
         <button class="tab" data-tab="system">系统与模型</button>
@@ -66,6 +71,7 @@
         </div>
         <div id="reports" class="list hidden"></div>
         <div id="notifications" class="list hidden"></div>
+        <div id="skills" class="hidden"></div>
         <div id="metrics" class="hidden"></div>
         <div id="events" class="hidden"></div>
         <div id="system" class="hidden"></div>
@@ -251,10 +257,67 @@
           await loadJobs();
         }catch(error){jobNote(error.message,true)}
       };
-      function selectTab(tab){if(tab==='market')loadJobs();activeTab=tab;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));['experts','market','reports','notifications','metrics','events','system'].forEach(id=>$(id).classList.toggle('hidden',id!==tab));$('panelTitle').textContent={experts:'专家审核',market:'岗位管理',reports:'内容治理',notifications:'预约通知',metrics:'PMF 数据',events:'用户行为',system:'系统与模型'}[tab]}
+      let skillsRequest=0;
+      const runLabels={
+        job_recommendation:'岗位推荐',jd_resume:'简历优化',plan:'已生成计划',fixed_plan:'标准计划',
+        approved:'已确认',revised:'已修改',run:'开始执行',running:'执行中',completed:'已完成',
+        failed:'失败',cancelled:'已取消',superseded:'已替换',awaiting_input:'待补信息',
+        awaiting_confirmation:'待确认',no_results:'无可用结果',model_call:'请求模型',model_result:'模型返回',
+        search_result:'检索返回',invalid_action:'拦截无效动作',decision_error:'调整检索失败',model_stop:'停止扩展',
+        review:'独立核验职责与指标',rewrite:'证据不足，重写',schema_repair:'修正格式',verified:'结果核验',context:'读取材料',
+        search:'搜索',analyze:'生成草稿',rank:'排序',verify:'核验',save:'保存',met:'达到目标',partial:'部分达成',empty:'未达成',
+        MISSING_PROFILE:'画像待补',NO_RESUME_SOURCE:'缺少材料',STEP_FAILED:'工具或格式异常',
+        BUDGET_LIMIT:'时间或用量上限',RETRY_LIMIT_REACHED:'重试已达上限',TASK_FAILED:'任务异常'
+      };
+      const describe=value=>runLabels[value]||value;
+      const localTime=value=>value?new Date(value+'Z').toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'';
+      async function loadSkills(){
+        const root=$('skills'),request=++skillsRequest;
+        root.replaceChildren(text('p','正在读取职业技能与任务记录…','meta'));
+        try{
+          const data=await api('/api/v1/admin/career-skills');
+          if(request!==skillsRequest||!adminToken)return;
+          const counts=data.outcomes,grid=text('div','','skillsGrid');
+          root.replaceChildren(text('h3','职业技能'),text('p','保存后对新执行生效。停用岗位调研、人岗匹配或简历优化将暂停对应的多步任务。其他技能停用后，普通对话仍可使用。','meta'),grid);
+          for(const skill of data.skills){
+            const panel=text('details','','skill'),heading=text('summary'),guide=text('textarea'),toggle=text('input'),label=text('label',' 启用'),save=text('button','保存新版本','btn primary'),message=text('span','','meta');
+            const title=()=>heading.textContent=skill.title+' · v'+skill.version+' · '+(skill.enabled?'使用中':'已停用');
+            title();guide.value=skill.guide;guide.maxLength=400;guide.rows=4;guide.setAttribute('aria-label',skill.title+'指导内容');
+            toggle.type='checkbox';toggle.checked=skill.enabled;label.prepend(toggle);
+            const line=text('div','','jobLine');line.append(label,message,save);panel.append(heading,guide,line);grid.append(panel);
+            save.onclick=async()=>{
+              if(!guide.value.trim()){message.textContent='请填写指导内容';return}
+              if(!confirm('保存「'+skill.title+'」新版本并对后续执行生效？'))return;
+              save.disabled=toggle.disabled=guide.disabled=true;
+              try{
+                const updated=await api('/api/v1/admin/career-skills/'+encodeURIComponent(skill.key),{method:'POST',body:JSON.stringify({guide:guide.value.trim(),enabled:toggle.checked,version:skill.version})});
+                Object.assign(skill,updated);title();message.textContent='已保存';
+              }catch(error){message.textContent=error.message}
+              finally{save.disabled=toggle.disabled=guide.disabled=false}
+            };
+          }
+          root.append(text('h3','执行记录'),text('p','达到目标 '+counts.met+' 次　部分达成 '+counts.partial+' 次　无可用结果 '+counts.empty+' 次'),
+            text('p','按每名用户最近保留的 30 个任务统计。下方展示最近更新的 30 个任务，时间为北京时间。仅显示动作和计数。','meta'));
+          if(!data.runs.length)root.append(text('p','还没有新版本的任务记录。','meta'));
+          for(const run of data.runs){
+            const panel=text('details','','skill');
+            panel.append(text('summary',[localTime(run.updated),describe(run.type),describe(run.status),describe(run.outcome),describe(run.reason)].filter(Boolean).join(' · ')));
+            const versions=Object.entries(run.skills).map(([key,v])=>(data.skills.find(s=>s.key===key)?.title||key)+' v'+v);
+            if(versions.length)panel.append(text('p',versions.join(' / '),'meta'));
+            const list=text('ol');
+            for(const row of run.trace){
+              const fields={attempt:'尝试',round:'检索轮次',found:'返回',accepted:'通过',rejected:'拦截',target:'目标',ms:'毫秒',max_tokens:'输出上限'};
+              const details=Object.entries(fields).filter(([key])=>row[key]!=null).map(([key,label])=>label+' '+row[key]);
+              list.append(text('li',[localTime(row.at),describe(row.step),describe(row.event),...details].filter(Boolean).join(' · ')));
+            }
+            panel.append(list);root.append(panel);
+          }
+        }catch(error){if(request===skillsRequest)root.replaceChildren(text('p',error.message,'notice bad'))}
+      }
+      function selectTab(tab){if(tab==='skills')loadSkills();if(tab==='market')loadJobs();activeTab=tab;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));['experts','market','reports','notifications','skills','metrics','events','system'].forEach(id=>$(id).classList.toggle('hidden',id!==tab));$('panelTitle').textContent={experts:'专家审核',market:'岗位管理',reports:'内容治理',notifications:'预约通知',skills:'职业技能与任务',metrics:'PMF 数据',events:'用户行为',system:'系统与模型'}[tab]}
       $('connect').onclick=async()=>{const username=$('username').value.trim();const password=$('password').value;if(!username||!password){setNotice('请输入管理员账号和密码。','bad');return}const button=$('connect');button.disabled=true;try{const response=await fetch(apiUrl('/api/v1/admin/login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password}),cache:'no-store'});let body={};try{body=await response.json()}catch{}if(!response.ok)throw new Error(typeof body.detail==='string'?body.detail:`登录失败 (${response.status})`);adminToken=body.access_token||'';$('password').value='';if(!adminToken)throw new Error('登录服务未返回有效会话');await load()}catch(error){adminToken='';$('password').value='';setNotice(error.message||'登录失败','bad')}finally{button.disabled=false}};
-      $('disconnect').onclick=()=>{adminToken='';++jobsRequest;$('jobsList').replaceChildren();jobNote('');selectTab('experts');snapshot={applications:[],reports:[],notifications:[],metrics:null,events:null,config:null,readiness:null,health:null};$('workspace').classList.add('hidden');$('disconnect').disabled=true;setNotice('已退出，登录会话已清除。','ok')};
-      $('refresh').onclick=()=>activeTab==='market'?loadJobs(jobsPage):load();document.querySelectorAll('.tab').forEach(x=>x.onclick=()=>selectTab(x.dataset.tab));['username','password'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter')$('connect').click()}));window.addEventListener('pagehide',()=>{adminToken=''});
+      $('disconnect').onclick=()=>{adminToken='';++skillsRequest;$('skills').replaceChildren();++jobsRequest;$('jobsList').replaceChildren();jobNote('');selectTab('experts');snapshot={applications:[],reports:[],notifications:[],metrics:null,events:null,config:null,readiness:null,health:null};$('workspace').classList.add('hidden');$('disconnect').disabled=true;setNotice('已退出，登录会话已清除。','ok')};
+      $('refresh').onclick=()=>activeTab==='skills'?loadSkills():activeTab==='market'?loadJobs(jobsPage):load();document.querySelectorAll('.tab').forEach(x=>x.onclick=()=>selectTab(x.dataset.tab));['username','password'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter')$('connect').click()}));window.addEventListener('pagehide',()=>{adminToken=''});
     })();
   </script>
 </body>

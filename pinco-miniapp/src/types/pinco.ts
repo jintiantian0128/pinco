@@ -534,6 +534,8 @@ export interface CareerWorkspace {
 }
 
 export interface CareerAgentTask {
+  plan_code?: string
+  outcome?: 'met' | 'partial' | 'empty'
   id: string
   type: 'job_recommendation' | 'jd_resume' | string
   title: string

@@ -58,6 +58,7 @@ const agentTaskStatusLabels: Record<string, string> = {
   running: '执行中',
   failed: '暂时失败，可恢复',
   completed: '已完成',
+  no_results: '暂无可用结果',
 }
 
 const CareerPage: React.FC = () => {
@@ -450,12 +451,22 @@ const CareerPage: React.FC = () => {
     })
   }
 
-  const continueAgentTask = (task: CareerAgentTask) => {
+  const continueAgentTask = async (task: CareerAgentTask) => {
+    if (task.status === 'awaiting_confirmation') {
+      const reply = await Taro.showModal({
+        title: task.title || '确认执行计划',
+        content: task.steps.map((step, index) => (index + 1) + '. ' + step.title).join('\n') +
+          (task.type === 'job_recommendation' ? '\n条件不变，最多检索 3 次。' : '\n仅生成草稿，不覆盖原简历。'),
+        confirmText: '确认开始',
+        cancelText: '暂不执行',
+      })
+      if (!reply.confirm) return
+    }
     const prompt = task.status === 'awaiting_confirmation'
       ? '确认开始'
       : task.status === 'failed' ? '重试' : '继续任务'
     Taro.switchTab({ url: '/pages/conversation/index' })
-    seedConversation('general', prompt, `继续：${task.title}`)
+    seedConversation('general', task.plan_code ? prompt + '（计划 ' + task.plan_code + '）' : prompt, `继续：${task.title}`)
   }
 
   const toggleLearningDay = async (day: number, completed: boolean) => {
@@ -506,7 +517,7 @@ const CareerPage: React.FC = () => {
   const activeAgentTask = sortedAgentTasks.find((task) => ['awaiting_confirmation', 'awaiting_input', 'running', 'failed'].includes(task.status))
   const visibleAgentTasks = [
     ...(activeAgentTask ? [activeAgentTask] : []),
-    ...sortedAgentTasks.filter((task) => task.status === 'completed').slice(0, 3),
+    ...sortedAgentTasks.filter((task) => ['completed', 'no_results'].includes(task.status)).slice(0, 3),
   ]
 
   const displayedJobs = [...workspace.jobs].sort((a,b) => Number(b.id === selectedJob) - Number(a.id === selectedJob))
@@ -601,13 +612,13 @@ const CareerPage: React.FC = () => {
         {visibleAgentTasks.map((task) => {
           const steps = task.steps || []
           const completedSteps = steps.filter((step) => step.status === 'completed').length
-          const canResume = task.status !== 'completed'
+          const canResume = !['completed', 'no_results'].includes(task.status)
           return (
             <View key={task.id} className={styles.taskItem}>
               <View className={styles.taskHeading}>
                 <Text className={styles.itemTitle}>{task.title || '求职任务'}</Text>
                 <Text className={`${styles.taskStatus} ${task.status === 'failed' ? styles.taskStatusFailed : ''}`}>
-                  {agentTaskStatusLabels[task.status] || task.status}
+                  {task.outcome === 'partial' ? '部分达成' : agentTaskStatusLabels[task.status] || task.status}
                 </Text>
               </View>
               {task.plan_source === 'fixed_recovery_plan' && <Text className={styles.taskNotice}>个性化规划暂不可用；当前使用受限标准计划，执行仍会逐步校验。</Text>}
@@ -615,6 +626,7 @@ const CareerPage: React.FC = () => {
               {steps.filter((step) => step.status === 'completed').slice(-3).map((step) => (
                 <Text key={step.id} className={styles.taskStep}>✓ {step.title}</Text>
               ))}
+              {task.status === 'no_results' && <Text className={styles.taskNotice}>{task.type === 'jd_resume' ? '没有通过核验的简历要点，请补充经历后重新发起。' : '没有符合条件的可核验岗位，可调整目标后重新发起。'}</Text>}
               {task.missing_inputs?.length ? <Text className={styles.taskNotice}>待补充：{task.missing_inputs.join('、')}</Text> : null}
               {task.failure?.message && <Text className={styles.taskFailure}>上次未完成：{task.failure.message}</Text>}
               {canResume && <View className={styles.secondaryButton} onClick={() => continueAgentTask(task)}>
