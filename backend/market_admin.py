@@ -23,7 +23,7 @@ def migrate(state, now, require_seed=False):
     for key, old in legacy.items():
         entry = history[key]
         entry["first_seen"] = min(old["first_seen"], entry["first_seen"], key=market.stamp)
-        for field in ("overrides", "control", "modified_at"):
+        for field in ("overrides", "control", "modified_at", "prior_detail"):
             if field in old:
                 entry[field] = old[field]
     state["market_history"] = history

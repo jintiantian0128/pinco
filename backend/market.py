@@ -120,6 +120,11 @@ def history(previous, incoming, now):
             record.update(last_seen=ts, status=row["status"], url=row["url"])
         if row["status"] == "detail" and (not record.get("detail") or
                                          stamp(ts) >= stamp(record["detail"]["checked_at"])):
+            old = record.get("detail")
+            if old and not (old.get("jd_description") or "").startswith("原页摘录：") and any(
+                    old.get(k) and (not row.get(k) or row[k].startswith("原页摘录："))
+                    for k in ("jd_description", "requirements", "salary_range")):
+                record["prior_detail"] = old  # Preserve richer evidence without renewing its timestamp.
             record["detail"] = row
         result[key] = record
     return result
