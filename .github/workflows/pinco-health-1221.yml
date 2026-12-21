@@ -13,14 +13,17 @@ jobs:
           python3 - <<'PY'
           import json, urllib.request, urllib.error, time
           healthy = False
-          for path in ('health', 'ready', 'ready'):
+          for path in ('health', 'api/v1/careers/catalog', 'ready', 'ready'):
               try:
                   with urllib.request.urlopen('https://flask-jk7n-277209-9-1430442234.sh.run.tcloudbase.com/' + path, timeout=50) as response:
                       data = json.load(response)
-                      sha = data.get('release_sha', '')
-                      print(path, response.status, data.get('status'), data.get('version'), sha if len(sha) == 40 else 'unknown', 'model', data.get('llm', {}).get('online'), 'state', data.get('state', {}).get('online'), 'durable', data.get('state', {}).get('durable'))
+                      sha = str(data.get('release_sha') or '')
+                      if 'catalog' in path:
+                          print('health catalog', response.status, data.get('version'),len(data.get('roles', [])))
+                          continue
+                      print(path, response.status, data.get('status'), data.get('version'), sha if len(sha) == 40 else 'unknown', 'model', (data.get('llm') or {}).get('online'), 'state', (data.get('state') or {}).get('online'), 'durable', (data.get('state') or {}).get('durable'))
                       if path == 'ready':
-                          healthy = data.get('status') == 'online' and data.get('llm', {}).get('online') and data.get('state', {}).get('online') and data.get('state', {}).get('durable')
+                          healthy = data.get('status') == 'online' and (data.get('llm') or {}).get('online') and (data.get('state') or {}).get('online') and (data.get('state') or {}).get('durable')
               except Exception as exc:
                   print(path, type(exc).__name__, getattr(exc, 'code', None))
               time.sleep(2)
