@@ -114,20 +114,21 @@ def run():
         day = datetime.now(market.TZ).toordinal()
         links, failures = discover(timed_search, day, cities=CITIES)
         print(json.dumps({"direct_links": len(links), "discovery_errors": failures}))
-        data = list(refresh_jobs.crawl(revisit(links, day)))
+        data = list(refresh_jobs.crawl(revisit(links, day), discover_related=True))
     now = datetime.now(market.TZ)
     if not isinstance(data, list) or len(data) > 1000:
         raise SystemExit("Expected a JSON array of up to 1000 observations")
     # Preserve older detail observations and first-seen timestamps on historical backfill.
     records = [market.validate(row, now) for row in data]
-    # Unreadable links remain reviewable but never count as fresh or erase the last known detail.
+    # A temporary parse failure is not evidence of closure. Preserve previous check times.
     if not args.reviewed:
         print(json.dumps({"by_status": {k: sum(r["status"] == k for r in records)
                                         for k in ("detail", "closed", "blocked", "unverified")}}))
+        records = [r for r in records if r["status"] in ("detail", "closed")]
     eligible = sum(market.fresh(r, now) for r in market.merge([], records, now))
     print(json.dumps({"verified_records": len(records), "fresh_details": eligible}))
     if not records:
-        raise SystemExit("No observations. Previous timestamps are unchanged.")
+        raise SystemExit("No readable detail or confirmed closure. Previous timestamps are unchanged.")
     if not args.check:
         print(json.dumps(publish(records) if args.publish else refresh_jobs.update(records)))
     if not args.reviewed and not eligible:

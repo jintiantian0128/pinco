@@ -165,3 +165,46 @@ class MarketTests(unittest.TestCase):
             request = opener.return_value.open.call_args.args[0]
             self.assertIn("&audience=",request.full_url)
             self.assertNotIn("fixture",request.full_url)
+
+    def test_public_html_verifies_title_employer_location_and_content(self):
+        import refresh_jobs
+        html = """<title>AI算法工程师招聘_示例科技招聘 - 智联招聘</title>
+        <h1>AI算法工程师</h1><ul><li><a>上海</a> 浦东新区</li><li>3-5年</li></ul>
+        <h2>职位描述</h2><div>岗位职责：设计企业问答助手，分析业务数据和评测数据，研发大模型检索模块。
+        任职资格：三年软件开发经验，有独立部署经验。</div>
+        <h2>工作地点</h2>办公楼<h2>公司信息</h2><a>示例科技</a>
+        <h2>相似职位</h2><a href="/jobdetail/CC009.htm?src=search">AI产品经理</a>
+        <a href="https://unsafe.invalid/jobdetail/CC008.htm">AI产品经理</a>"""
+        raw = {k:self.job[k] for k in ("platform","url","checked_at")}
+        links = []
+        result = market.validate(refresh_jobs.parse_detail(raw, html, links), self.now)
+        self.assertEqual(result["status"], "detail")
+        self.assertEqual(result["location"], "上海·浦东新区")
+        self.assertIsNone(result["salary_range"])
+        self.assertIn("三年软件",result["summary"])
+        self.assertNotIn("办公楼",result["summary"])
+        self.assertEqual([row["url"] for row in links],["https://www.zhaopin.com/jobdetail/CC009.htm"])
+        for bad in [html.replace("<h1>AI","<h1>其他"),html.replace("公司信息","推荐"),
+                    html.replace("<a>示例科技", "<a>其他企业"), html+"安全验证", html+"职位已过期"]:
+            self.assertNotEqual(refresh_jobs.parse_detail(raw,bad)["status"],"detail")
+        with patch.object(refresh_jobs,"read_page",side_effect=["User-agent: *\nAllow: /",html,html]), \
+                patch.object(refresh_jobs.time,"sleep"):
+            self.assertEqual(len(list(refresh_jobs.crawl([raw],discover_related=True))),2)
+
+    def test_partial_detail_retains_previous_evidence_without_renewing_it(self):
+        full = dict(self.job, requirements="三年以上经验", salary_range="面议")
+        excerpt = dict(self.job, checked_at=self.now.isoformat(), requirements="原页摘录：需要三年以上经验")
+        history = market.history({}, [full,excerpt],self.now)
+        record = history[market.identity(self.job["url"])]
+        self.assertEqual(record["prior_detail"]["checked_at"],self.job["checked_at"])
+        self.assertIsNone(record["detail"]["salary_range"])
+
+    def test_automatic_recheck_does_not_replace_details_on_transient_failure(self):
+        blocked = dict(self.job,status="blocked")
+        unknown = dict(self.job,status="unverified")
+        with patch.object(daily_market, "discover", return_value=([],0)), \
+                patch.object(daily_market.refresh_jobs,"crawl",return_value=[self.job,blocked,unknown]), \
+                patch.object(daily_market, "publish", return_value={}) as publish, \
+                patch.object(sys, "argv", ["daily_market.py","--publish"]):
+            daily_market.run()
+            self.assertEqual([r["status"] for r in publish.call_args.args[0]],["detail"])
