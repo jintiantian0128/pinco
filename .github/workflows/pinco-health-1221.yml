@@ -2,10 +2,11 @@ name: Pinco release health check
 on:
   push:
     branches: [codex/pinco-health-1221]
-permissions: {}
+permissions:
+  contents: read
 jobs:
   ready:
-    timeout-minutes: 4
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - name: Check public release and readiness
@@ -29,3 +30,20 @@ jobs:
               time.sleep(2)
           if not healthy: raise SystemExit(1)
           PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: d12f191a789acebb2310e3f5c1799478da3c45e5
+      - name: Run production smoke tests with disposable accounts
+        run: |
+          failed=0
+          for check in smoke_local_session smoke_public_agent smoke_public_image_ocr; do
+            if ! python3 "backend/scripts/$check.py" "https://flask-jk7n-277209-9-1430442234.sh.run.tcloudbase.com" > "$RUNNER_TEMP/$check.log" 2>&1; then
+              echo "ready $check failed"
+              grep -E 'File ".*/smoke_.*.py", line' "$RUNNER_TEMP/$check.log" | tail -1
+              failed=1
+            else
+              echo "ready $check passed"
+            fi
+          done
+          exit "$failed"
