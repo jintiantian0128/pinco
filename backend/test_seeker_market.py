@@ -79,6 +79,30 @@ class SeekerMarketTests(unittest.TestCase):
         self.assertNotIn(req.value, main.build_agent_memory_context(main.get_agent_user_context(self.uid)))
         self.assertFalse(main.get_workspace(self.uid)["memory_proposals"])
 
+    def test_profile_consent_and_progress_refusal_are_independent(self):
+        text = ("这是我的长期求职档案，请记住三项信息：工作年限是3年，"
+                "目标岗位是AI产品经理，目标城市是上海。只确认你理解了什么，不要记录求职进度。")
+        profile = {"years_experience": "3年", "target_role": "AI产品经理", "target_city": "上海"}
+        result = {}
+        suggestion = main.persist_chat_turn(
+            self.uid, text, "收到", memory_result=result,
+            memory_updates=[dict(key=k, value=v, confidence=1) for k, v in profile.items()],
+            progress_suggestion={"milestone": "resume_completed"})
+        self.assertTrue(result["memory_updated"])
+        stored = self.store.load()["users"][self.uid]
+        self.assertEqual({k: v["value"] for k, v in stored["career_memory"].items()}, profile)
+        self.assertIsNone(suggestion)
+        self.assertFalse(stored.get("agent_prompt_history"))
+
+    def test_scoped_refusal_does_not_bypass_other_memory_refusals(self):
+        for text in ("不要记录求职进度。目标城市上海。", "请记住上海，不要记录求职进度和城市。",
+                     "请记住上海，但别保存城市，不要记录求职进度。",
+                     "不要记住上海，不要记录求职进度。", "请记住上海，但不要记。"):
+            with self.subTest(text=text):
+                user = {}
+                seeker.remember(user, dict(key="target_city", value="上海", confidence=1), text, "now")
+                self.assertFalse(user.get("career_memory"))
+
     def test_no_unverified_or_sensitive_automatic_memory(self):
         user = {}
         for text, value in [("请记住我喜欢访谈", "擅长领导团队"), ("别记我喜欢画图", "喜欢画图"),
