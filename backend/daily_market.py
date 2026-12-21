@@ -5,6 +5,8 @@ from itertools import zip_longest
 import json
 import os
 import sys
+import signal
+from urllib.parse import urlencode, urlsplit
 import time
 from urllib.request import Request, build_opener
 
@@ -20,14 +22,18 @@ KEYWORDS = (
 )
 
 
-def discover(search, day, delay=time.sleep):
+CITIES = ("上海", "北京", "深圳", "杭州", "南京")
+
+
+def discover(search, day, delay=time.sleep, cities=()):
     """Rotate aliases across sites. A failing provider never silently becomes a successful crawl."""
     buckets, failures = [], 0
     for i, platform in enumerate(market.SITES):
-        for family in KEYWORDS:
+        for j, family in enumerate(KEYWORDS):
             query = family[(day + i) % len(family)]
             try:
-                results = search(query, None, platform, 5)
+                city = cities[(day + i + j) % len(cities)] if cities else None
+                results = search(query, city, platform, 5)
             except (RuntimeError, OSError, ValueError):
                 failures += 1
                 results = []
@@ -42,17 +48,58 @@ def discover(search, day, delay=time.sleep):
     return list(links.values())[:40], failures
 
 
-def publish(rows):
+def revisit(links, day):
+    # Include known direct URLs if search returns redirects or has no new links.
+    candidates = {}
+    for row in market.snapshot():
+        if row.get("status") == "detail":
+            candidates[market.identity(row["url"])] = dict(platform=row["platform"], url=row["url"])
+    known = list(candidates.values())
+    first = (day * 12) % max(1, len(known))
+    unique = {}
+    for row in links[:28] + known[first:] + known[:first] + links[28:]:
+        unique.setdefault(market.identity(row["url"]), row)
+    return list(unique.values())[:40]
+
+
+def credentials():
     token = os.environ.get("PINCO_MARKET_IMPORT_TOKEN", "")
-    if not token:
-        raise RuntimeError("missing market import credential")
-    request = Request(ENDPOINT, data=json.dumps(rows).encode("utf8"),
-                      headers={"Content-Type": "application/json", "X-Pinco-Market-Token": token})
+    if token:
+        return {"X-Pinco-Market-Token": token}
+    url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+    bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+    if not bearer or urlsplit(url).scheme != "https" or not (urlsplit(url).hostname or "").endswith(".actions.githubusercontent.com"):
+        raise RuntimeError("Use the main branch Actions workflow, an import credential, or admin JSON import")
+    url += ("&" if "?" in url else "?") + urlencode({"audience": ENDPOINT})
+    request = Request(url, headers={"Authorization": "Bearer " + bearer})
+    with build_opener(refresh_jobs.NoRedirect).open(request, timeout=12) as resp:
+        value = json.load(resp)["value"]
+    if not value:
+        raise RuntimeError("missing workload identity")
+    return {"X-Pinco-Market-Oidc": value}
+
+
+def publish(rows):
+    request = Request(ENDPOINT, data=json.dumps(rows, ensure_ascii=False).encode("utf8"),
+                      headers={"Content-Type": "application/json", **credentials()})
     with build_opener(refresh_jobs.NoRedirect).open(request, timeout=25) as resp:
         receipt = json.load(resp)
     if receipt.get('received') != len(rows):
         raise RuntimeError("incomplete market import receipt")
     return {key: receipt.get(key) for key in ("received", "eligible", "history")}
+
+
+def timed_search(*args):
+    def timeout(*_):
+        raise TimeoutError("discovery timed out")
+    previous = signal.signal(signal.SIGALRM, timeout)
+    try:
+        from main import _baidu_search_jobs
+        signal.alarm(15)
+        return _baidu_search_jobs(*args)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def run():
@@ -64,19 +111,23 @@ def run():
     if args.reviewed:
         data = json.load(sys.stdin)
     else:
-        from main import _baidu_search_jobs
-        links, failures = discover(_baidu_search_jobs, datetime.now(market.TZ).toordinal())
+        day = datetime.now(market.TZ).toordinal()
+        links, failures = discover(timed_search, day, cities=CITIES)
         print(json.dumps({"direct_links": len(links), "discovery_errors": failures}))
-        data = list(refresh_jobs.crawl(links))
+        data = list(refresh_jobs.crawl(revisit(links, day)))
     now = datetime.now(market.TZ)
-    records = market.merge([], data, now)
-    # Do not erase a valid record when a provider temporarily refuses a check.
+    if not isinstance(data, list) or len(data) > 1000:
+        raise SystemExit("Expected a JSON array of up to 1000 observations")
+    # Preserve older detail observations and first-seen timestamps on historical backfill.
+    records = [market.validate(row, now) for row in data]
+    # Unreadable links remain reviewable but never count as fresh or erase the last known detail.
     if not args.reviewed:
-        records = [r for r in records if r["status"] in ("detail", "closed")]
-    eligible = sum(market.fresh(r, now) for r in records)
+        print(json.dumps({"by_status": {k: sum(r["status"] == k for r in records)
+                                        for k in ("detail", "closed", "blocked", "unverified")}}))
+    eligible = sum(market.fresh(r, now) for r in market.merge([], records, now))
     print(json.dumps({"verified_records": len(records), "fresh_details": eligible}))
     if not records:
-        raise SystemExit("No usable detail or closure. Previous timestamps are unchanged.")
+        raise SystemExit("No observations. Previous timestamps are unchanged.")
     if not args.check:
         print(json.dumps(publish(records) if args.publish else refresh_jobs.update(records)))
     if not args.reviewed and not eligible:

@@ -17,3 +17,4 @@ PyMySQL>=1.1.1
 # wheel, so user images are not sent to a new external OCR service.
 rapidocr==3.9.2
 onnxruntime>=1.17.0,<2.0.0
+PyJWT[crypto]>=2.12.1,<3

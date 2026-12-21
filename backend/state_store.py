@@ -414,6 +414,43 @@ class MySQLStateStore(StateStore):
         finally:
             connection.close()
 
+    def market_transaction(self, operation, version, migrate, write=False):
+        """Keep jobs outside the user state blob and serialize writers across instances."""
+        connection = self._connect()
+        try:
+            with connection.cursor() as cursor:
+                key = ("pinco_market",)
+                query = f"SELECT state_json FROM `{self.table}` WHERE state_key=%s"
+                cursor.execute(query, key)
+                row = cursor.fetchone()
+                state = json.loads(row[0]) if row else {}
+                if write or state.get("market_version") != version:
+                    if not row:
+                        cursor.execute(f"INSERT IGNORE INTO `{self.table}` (state_key,state_json) VALUES (%s,%s)",
+                                       (*key, "{}"))
+                    cursor.execute(query + " FOR UPDATE", key)
+                    state = json.loads(cursor.fetchone()[0])
+                    if state.get("market_version") != version:
+                        if "market_history" not in state:
+                            cursor.execute(query, ("pinco_state",))
+                            legacy = cursor.fetchone()
+                            if legacy:
+                                previous = json.loads(legacy[0])
+                                state.update({k: previous[k] for k in ("market_index", "market_history") if k in previous})
+                        migrate(state)
+                    result = operation(state["market_history"])
+                    payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+                    cursor.execute(f"UPDATE `{self.table}` SET state_json=%s WHERE state_key=%s", (payload, *key))
+                else:
+                    result = operation(state["market_history"])
+            connection.commit()
+            return result
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def reserve_monthly_usage(self, key: str, limit: int) -> Dict[str, Any]:
         connection = self._connect()
         try:

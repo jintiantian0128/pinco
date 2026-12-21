@@ -18,6 +18,8 @@ import experience
 from career_taxonomy import role_interview_focus, translate_job_query
 import seeker
 import market
+import market_admin
+import market_auth
 import career_loop
 import career_service
 from expert_knowledge import (
@@ -2503,6 +2505,11 @@ def health_check():
 @app.get("/ready")
 def readiness_check():
     """Return dependency readiness separately from the cheap liveness probe."""
+    state_health = build_state_health_summary()
+    if state_health.get("online") and state_health.get("backend") == "mysql":
+        now = datetime.now(market.TZ)
+        state_health["market_records"] = with_market(now, len)
+        state_health["market_version"] = market_admin.SEED_VERSION
     return {
         "status": "online",
         "model": DEFAULT_MODEL,
@@ -2511,7 +2518,7 @@ def readiness_check():
         "mock_mode": MOCK_MODE,
         "provider": LLM_PROVIDER,
         "llm": probe_llm(),
-        "state": build_state_health_summary(),
+        "state": state_health,
         "check": "readiness",
     }
 
@@ -8842,33 +8849,80 @@ def _jobs_from_search_results(query: str, city: Optional[str], platform_label: s
         ))
     return jobs
 
-@app.post("/api/v1/admin/market/import")
-def import_market(rows: List[Dict[str, Any]], x_pinco_admin_token: Optional[str] = Header(default=None),
-                  x_pinco_market_token: Optional[str] = Header(default=None)):
-    collector_token = os.environ.get("PINCO_MARKET_IMPORT_TOKEN", "")
-    if not (collector_token and isinstance(x_pinco_market_token, str)
-            and secrets_compare(collector_token, x_pinco_market_token)):
-        require_admin_token(x_pinco_admin_token)
+def with_market(now, operation, write=False):
+    store = get_state_store()
+    if store.backend_name == "mysql":
+        return store.market_transaction(operation, market_admin.SEED_VERSION,
+                                        lambda state: market_admin.migrate(state, now, require_seed=True), write)
     with _state_lock:
         state = load_beta_state()
-        now = datetime.now(market.TZ)
+        if state.get("market_version") != market_admin.SEED_VERSION:
+            market_admin.migrate(state, now)
+        result = operation(state["market_history"])
+        if write:
+            save_beta_state(state)
+        return result
+
+
+@app.post("/api/v1/admin/market/import")
+def import_market(rows: List[Dict[str, Any]], x_pinco_admin_token: Optional[str] = Header(default=None),
+                  x_pinco_market_token: Optional[str] = Header(default=None),
+                  x_pinco_market_oidc: Optional[str] = Header(default=None)):
+    collector_token = os.environ.get("PINCO_MARKET_IMPORT_TOKEN", "")
+    if not (collector_token and isinstance(x_pinco_market_token, str)
+            and secrets_compare(collector_token, x_pinco_market_token)) and not market_auth.trusted(x_pinco_market_oidc):
+        require_admin_token(x_pinco_admin_token if isinstance(x_pinco_admin_token, str) else None)
+    now = datetime.now(market.TZ)
+    if not 1 <= len(rows) <= 1000:
+        raise HTTPException(status_code=400, detail="每批需包含 1 至 1000 条岗位记录")
+    cleaned = []
+    for i, raw in enumerate(rows, 1):
         try:
-            result = market.merge(state.get("market_index", []), rows, now)
+            cleaned.append(market.validate(raw, now))
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
-            raise HTTPException(status_code=400, detail="岗位格式或来源错误，整批未更新") from exc
-        state["market_history"] = market.history(state.get("market_history", {}), state.get("market_index", []) + rows, now)
-        state["market_index"] = result
-        save_beta_state(state)
-    return {"received": len(rows), "eligible": sum(market.fresh(row, now) for row in result), "history": len(state["market_history"])}
+            raise HTTPException(status_code=400, detail=f"第 {i} 条格式或来源错误，整批未更新") from exc
+
+    def ingest(history):
+        before = len(history)
+        history.update(market.history(history, cleaned, now))
+        return {"received": len(rows), "added": len(history) - before, "history": len(history),
+                "eligible": sum(market.fresh(r, now) for r in market_admin.visible_index(history, now))}
+    return with_market(now, ingest, write=True)
+
+
+@app.get("/api/v1/admin/market")
+def list_market(q: str = "", status: str = "", page: int = 1, x_pinco_admin_token: Optional[str] = Header(default=None)):
+    require_admin_token(x_pinco_admin_token)
+    now = datetime.now(market.TZ)
+    return with_market(now, lambda h: market_admin.listing(h, now, q[:160], status, max(page, 1)))
+
+
+class MarketChange(BaseModel):
+    key: str
+    revision: str
+    action: str
+    fields: Dict[str, Optional[str]] = Field(default_factory=dict)
+
+
+@app.post("/api/v1/admin/market/manage")
+def manage_market(change: MarketChange, x_pinco_admin_token: Optional[str] = Header(default=None)):
+    require_admin_token(x_pinco_admin_token)
+    now = datetime.now(market.TZ)
+
+    def change_record(history):
+        if change.key not in history:
+            raise HTTPException(status_code=404, detail="找不到该岗位")
+        try:
+            return market_admin.apply(history, change, now)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return with_market(now, change_record, write=True)
 
 
 def current_market(now):
-    with _state_lock:
-        published = load_beta_state().get("market_index", [])
-    rows = market.merge(market.snapshot(), [], now)
-    for i in range(0, len(published), 1000):
-        rows = market.merge(rows, published[i:i + 1000], now)
-    return rows
+    return with_market(now, lambda h: market_admin.visible_index(h, now))
 
 
 @app.get("/api/v1/workspace/briefing")
@@ -8913,6 +8967,7 @@ async def search_jobs(request: JobSearchRequest):
     rows = current_market(now)
     excluded = {row["url"] for row in rows if not market.fresh(row, now)}
     excluded_ids = {market.identity(link) for link in excluded}
+    managed_ids = {market.identity(row["url"]) for row in rows}
     excluded_paths = {(row["platform"], market.urlsplit(row["url"]).path) for row in rows if not market.fresh(row, now)}
     limit = min(max(request.limit, 1), 20)
     jobs: List[JobResult] = []
@@ -8970,6 +9025,8 @@ async def search_jobs(request: JobSearchRequest):
     for job in jobs:
         if not job.url or market.identity(job.url) in seen_urls or job.url in excluded or market.identity(job.url) in excluded_ids:
             continue
+        if job.source_status != "indexed_detail" and market.identity(job.url) in managed_ids:
+            continue  # Provider snippets must not supersede operator edits or reintroduce excluded jobs.
         if not market.cohort_match(query, job.title + " " + job.summary):
             continue
         if years is not None and experience.evaluate(job.model_dump(), years)[0]:

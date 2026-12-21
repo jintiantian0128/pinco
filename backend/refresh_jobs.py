@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.robotparser import RobotFileParser
@@ -126,6 +127,11 @@ def crawl(items):
             if record["status"] == "blocked":
                 policies[origin] = None
             yield market.validate(record, datetime.now(market.TZ))
+        except HTTPError as exc:
+            policies[origin] = None
+            print(key, "stop: HTTP", exc.code, file=sys.stderr)
+            if exc.code in (401, 403, 429):
+                yield dict(row, status="blocked")
         except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
             policies[origin] = None
             print(key, "skip:", type(exc).__name__, file=sys.stderr)
