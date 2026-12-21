@@ -13,12 +13,16 @@
     .tabs{display:flex;gap:8px;margin:22px 0 14px}.tab{border:0;background:transparent;border-radius:12px;padding:10px 15px;color:var(--muted);font-weight:700;cursor:pointer}.tab.active{background:#ebe4ff;color:#5d34d4}.panel{padding:22px;min-height:280px}.panel.stat{min-height:0}.panelHead{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px}.panel h2{margin:0;font-size:22px}.list{display:grid;gap:14px}.card{padding:18px;box-shadow:none}.cardTop{display:flex;justify-content:space-between;gap:14px}.card h3{margin:0 0 5px;font-size:18px}.meta,.muted{color:var(--muted);font-size:13px}.copy{white-space:pre-wrap;line-height:1.7;margin:14px 0}.facts{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}.chip{font-size:12px;border-radius:999px;background:var(--wash);padding:6px 10px}.links a{color:var(--purple);display:block;word-break:break-all;margin:5px 0}.reviewProfile{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:15px}.reviewProfile label{display:grid;gap:6px;color:var(--muted);font-size:12px}.reviewProfile input,.reviewProfile select{width:100%;border:1px solid var(--line);background:var(--wash);border-radius:12px;padding:11px;outline:none}.review{display:grid;grid-template-columns:1fr auto;gap:10px;margin-top:10px}.review textarea{min-height:72px;resize:vertical;border:1px solid var(--line);border-radius:12px;padding:11px}.actions{display:flex;flex-wrap:wrap;align-content:flex-start;gap:8px}.empty{text-align:center;color:var(--muted);padding:62px 20px}.metricGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.metricCard{border:1px solid var(--line);border-radius:16px;padding:16px;background:var(--wash)}.metricCard strong{display:block;font-size:24px;margin:7px 0}.metricCard small{color:var(--muted);line-height:1.5}.metricNote{margin-top:16px;padding:14px 16px;border-radius:14px;background:#fff8e8;color:#725019;line-height:1.6}.hidden{display:none!important}
     @media(max-width:1000px){.metricGrid{grid-template-columns:repeat(2,1fr)}}
     @media(max-width:760px){.shell{width:min(100% - 20px,1180px);padding-top:24px}.hero{align-items:flex-start;flex-direction:column}.login{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}.metricGrid{grid-template-columns:1fr}.panel{padding:15px}.cardTop,.review,.reviewProfile{grid-template-columns:1fr;display:grid}.actions{margin-top:4px}.tabs{overflow:auto}}
+    .tabs{flex-wrap:wrap}.jobLine{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
+    #jobsQuery{flex:1;min-width:160px}#jobsState{width:auto;font:inherit}#market .btn{padding:9px 13px;font-size:14px;text-decoration:none}
+    #jobsList{margin-top:16px;overflow-wrap:anywhere}#market label{min-width:0}#market textarea{font:inherit;font-size:14px;line-height:1.55;resize:vertical}
+    #market .chip{white-space:nowrap}#market .notice:empty{display:none}
   </style>
 </head>
 <body>
   <main class="shell">
     <section class="hero">
-      <div><div class="eyebrow">Pinco Operations</div><h1>运营工作台</h1><p>处理专家申请、学社举报并查看真实 PMF 数据。使用云托管中配置的管理员账号登录；登录凭证只保存在当前页面内存，刷新或关闭页面后即清除。</p></div>
+      <div><div class="eyebrow">Pinco Operations</div><h1>运营工作台</h1><p>管理岗位、处理专家申请、学社举报并查看真实 PMF 数据。使用云托管中配置的管理员账号登录；登录凭证只保存在当前页面内存，刷新或关闭页面后即清除。</p></div>
       <div class="badge">先核验，再展示</div>
     </section>
     <section class="login">
@@ -37,6 +41,7 @@
       </div>
       <nav class="tabs" aria-label="工作台栏目">
         <button class="tab active" data-tab="experts">专家审核</button>
+        <button class="tab" data-tab="market">岗位管理</button>
         <button class="tab" data-tab="reports">内容治理</button>
         <button class="tab" data-tab="notifications">预约通知</button>
         <button class="tab" data-tab="metrics">PMF 数据</button>
@@ -46,6 +51,19 @@
       <section class="panel">
         <div class="panelHead"><h2 id="panelTitle">专家审核</h2><button id="refresh" class="btn ghost">刷新</button></div>
         <div id="experts" class="list"></div>
+        <div id="market" class="hidden">
+          <div class="jobLine">
+            <input id="jobsQuery" type="search" class="token" aria-label="搜索岗位" placeholder="岗位、公司、城市、平台或来源链接">
+            <select id="jobsState" class="token" aria-label="岗位状态"></select>
+            <button class="btn primary" id="jobsSearch">查询</button>
+            <label class="btn ghost">导入 JSON<input type="file" id="jobsFile" accept=".json,application/json" hidden></label>
+          </div>
+          <p class="meta">小程序仅推荐最近 48 小时内读到详情且未过期的上架岗位。可读不代表仍在招聘，核验时请打开原页。时间为北京时间。</p>
+          <div class="jobLine"><span class="meta" id="jobTotals"></span><div class="actions">
+            <button class="btn ghost" id="jobsPrev">上一页</button><button class="btn ghost" id="jobsNext">下一页</button>
+          </div></div>
+          <div id="jobNote" role="status"></div><div id="jobsList" class="list"></div>
+        </div>
         <div id="reports" class="list hidden"></div>
         <div id="notifications" class="list hidden"></div>
         <div id="metrics" class="hidden"></div>
@@ -143,10 +161,100 @@
       function renderConfig(data){const root=$('system');root.replaceChildren();const card=text('article','','card');card.append(text('h3','当前模型配置'),text('p',`当前 DeepSeek 直连 · ${data.model||'deepseek-chat'} · ${data.api_key_configured?'API Key 已配置':'API Key 未配置'} · ${data.mock_mode?'未连接真实模型':'真实模型模式'}`,'meta'));const form=text('div','','reviewProfile');const provider=text('div','DeepSeek','metricNote');const base=document.createElement('input');base.value=data.base_url||'https://api.deepseek.com';base.placeholder='https://api.deepseek.com';const model=document.createElement('input');model.value=data.model||'deepseek-chat';model.placeholder='DeepSeek 模型名称';const key=document.createElement('input');key.type='password';key.autocomplete='new-password';key.placeholder='输入 DeepSeek API Key（不会回显）';const save=text('button','保存并应用','btn primary');save.onclick=async()=>{if(!key.value.trim()){setNotice('请输入 DeepSeek API Key；为避免密钥丢失，不提供回显或空值覆盖。','bad');return}save.disabled=true;try{await api('/api/v1/config',{method:'POST',body:JSON.stringify({provider:'deepseek',base_url:base.value.trim(),model:model.value.trim(),api_key:key.value.trim()})});key.value='';setNotice('DeepSeek 配置已应用到当前后端进程。','ok');await load()}catch(e){setNotice(e.message,'bad');save.disabled=false}};form.append(provider,base,model,key,save);card.append(form,text('div',data.note||'密钥仅在提交时传输，不会回传或保存在此页面。正式环境请在云托管设置 DEEPSEEK_API_KEY。','metricNote'));root.append(card)}
       async function reviewExpert(id,decision,note,displayName,bindExpertId,button){if(!confirm(`确认执行“${button.textContent}”？`))return;button.disabled=true;try{await api(`/api/v1/admin/expert-applications/${encodeURIComponent(id)}/review`,{method:'POST',body:JSON.stringify({decision,review_note:note,display_name:displayName,bind_expert_id:bindExpertId||null})});await load()}catch(e){setNotice(e.message,'bad');button.disabled=false}}
       async function moderate(id,decision,note,button){if(!confirm(`确认执行“${button.textContent}”？`))return;button.disabled=true;try{await api(`/api/v1/admin/community/posts/${encodeURIComponent(id)}/moderate`,{method:'POST',body:JSON.stringify({decision,note})});await load()}catch(e){setNotice(e.message,'bad');button.disabled=false}}
-      function selectTab(tab){activeTab=tab;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));['experts','reports','notifications','metrics','events','system'].forEach(id=>$(id).classList.toggle('hidden',id!==tab));$('panelTitle').textContent={experts:'专家审核',reports:'内容治理',notifications:'预约通知',metrics:'PMF 数据',events:'用户行为',system:'系统与模型'}[tab]}
+      const marketPath='/api/v1/admin/market';
+      const states={'':'全部岗位',active:'近期可读',expired:'已过期',blocked:'访问受限',unverified:'待核验',closed:'已停招',hidden:'已下架',deleted:'回收站'};
+      const jobFields={title:['岗位名称',80],company:['公司',80],location:['工作地点',70],salary_range:['薪酬范围',80],summary:['摘要',230],jd_description:['岗位职责',6000],requirements:['任职要求',4000]};
+      let jobsPage=1, jobsRequest=0;
+      const jobNote=(value,bad=false)=>{const el=$('jobNote');el.textContent=value;el.className='notice '+(bad?'bad':'ok')};
+      function jobButton(label,style,onClick){
+        const button=text('button',label,'btn '+style);
+        button.type='button';button.onclick=onClick;return button;
+      }
+      async function loadJobs(page=1){
+        const request=++jobsRequest, root=$('jobsList'), status=$('jobsState').value;
+        const params=new URLSearchParams({page,status,q:$('jobsQuery').value.trim()});
+        root.replaceChildren(text('div','正在读取岗位…','empty'));
+        try{
+          const data=await api(marketPath+'?'+params);
+          if(request!==jobsRequest||!adminToken)return;
+          if(page>1&&!data.items.length)return loadJobs(page-1);
+          jobsPage=page;
+          const counts=data.counts, all=Object.values(counts).reduce((a,b)=>a+b,0)-(counts.deleted||0);
+          for(const option of $('jobsState').options){
+            option.textContent=states[option.value]+' · '+(option.value?counts[option.value]||0:all);
+          }
+          $('jobTotals').textContent='共 '+data.total+' 条 · 第 '+page+' / '+Math.max(1,Math.ceil(data.total/20))+' 页';
+          $('jobsPrev').disabled=page<=1;$('jobsNext').disabled=page*20>=data.total;
+          root.replaceChildren(...data.items.map(jobCard));
+          if(!data.items.length)root.append(text('div','没有符合筛选条件的岗位。','empty'));
+        }catch(e){if(request===jobsRequest)root.replaceChildren(text('div',e.message,'notice bad'))}
+      }
+      function jobCard(item){
+        const card=text('article','','card'), top=text('div','','jobLine'), main=text('div');
+        const heading=text('h3',item.title||item.source+' · '+item.url.split('/').pop());
+        const time=value=>value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'无';
+        main.append(heading,text('div',[item.company,item.location,item.salary_range].filter(Boolean).join(' · ')||'暂无可读详情','meta'));
+        const tag=text('span',states[item.state],'chip '+(item.state==='active'?'success':'warning'));
+        top.append(main,tag);card.append(top,text('p',item.source+' · 最近检查 '+time(item.checked_at)+(item.edited.length?' · 已人工编辑':''),'meta'));
+        const actions=text('div','','actions'), detail=text('div','','hidden'), feedback=text('div','','notice bad');
+        const link=text('a','查看来源 ↗','btn ghost');link.href=item.url;link.target='_blank';link.rel='noopener noreferrer';
+        const expand=jobButton('查看 / 编辑','ghost',()=>{
+          detail.classList.toggle('hidden');expand.textContent=detail.classList.contains('hidden')?'查看 / 编辑':'收起';
+        });
+        async function change(action,fields={}){
+          const warnings={delete:'移入回收站后将停止展示，恢复时仍保持下架。',hide:'确认下架？后续采集不会自动上架。',verify:'确认已打开来源并核实岗位仍可投、信息与原页一致？这将更新核验时间。',show:'确认重新上架？',restore:'确认恢复到已下架列表？'};
+          if(warnings[action]&&!confirm(warnings[action]))return;
+          const buttons=card.querySelectorAll('button');buttons.forEach(b=>b.disabled=true);
+          try{
+            const result=await api(marketPath+'/manage',{method:'POST',body:JSON.stringify({key:item.key,revision:item.revision,action,fields})});
+            jobNote((result.title||result.source)+' · 操作成功 · '+states[result.state]);
+            await loadJobs(jobsPage);
+          }catch(e){feedback.textContent=e.message;buttons.forEach(b=>b.disabled=false)}
+        }
+        actions.append(expand,link);
+        if(item.state==='deleted') actions.append(jobButton('恢复至下架列表','success',()=>change('restore')));
+        else{
+          const hidden=item.state==='hidden';
+          actions.append(jobButton(hidden?'重新上架':'下架',hidden?'success':'warning',()=>change(hidden?'show':'hide')),jobButton('删除','danger',()=>change('delete')));
+        }
+        detail.append(text('p','首次发现 '+time(item.first_seen)+' · 详情核验 '+time(item.detail_at)+' · 最近人工操作 '+time(item.modified_at),'meta'));
+        const form=text('div','','reviewProfile'), inputs={};
+        for(const [key,[label,max]] of Object.entries(jobFields)){
+          const box=text('label',label+(item.edited.includes(key)?' · 人工修订':''));
+          const input=text(max>100?'textarea':'input');input.maxLength=max;input.value=item[key]||'';input.name=key;input.disabled=item.state==='deleted';
+          if(max>100){box.style.gridColumn='1 / -1';input.rows=3;input.className='token'}
+          inputs[key]=input;box.append(input);form.append(box);
+        }
+        detail.append(form);
+        if(item.state!=='deleted'){
+          const fields=()=>Object.fromEntries(Object.entries(inputs).map(([k,v])=>[k,v.value.trim().replace(/\s*\n\s*/g,' ')||null]));
+          const save=text('div','','actions');
+          if(item.detail_at)save.append(jobButton('保存编辑','primary',()=>change('edit',fields())));
+          save.append(jobButton('已核验原页并更新','success',()=>change('verify',fields())));
+          detail.append(text('p','普通编辑不更新核验时间。已下架的岗位核验后仍需手动上架。','meta'),save);
+        }
+        card.append(actions,detail,feedback);return card;
+      }
+      for(const [value,label] of Object.entries(states))$('jobsState').add(new Option(label,value));
+      $('jobsState').onchange=()=>loadJobs();$('jobsSearch').onclick=()=>loadJobs();
+      $('jobsQuery').onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)loadJobs()};
+      $('jobsPrev').onclick=()=>loadJobs(jobsPage-1);$('jobsNext').onclick=()=>loadJobs(jobsPage+1);
+      $('jobsFile').onchange=async e=>{
+        const file=e.target.files[0];e.target.value='';if(!file)return;
+        try{
+          if(file.size>4000000)throw new Error('请选择 4 MB 以内的岗位 JSON 文件');
+          const rows=JSON.parse(await file.text());
+          if(!Array.isArray(rows)||!rows.length||rows.length>1000)throw new Error('每次导入 1 至 1000 条岗位记录');
+          if(!confirm('确认导入 '+rows.length+' 条经核验的岗位记录？相同来源按时间去重，保留人工下架和编辑。'))return;
+          const r=await api(marketPath+'/import',{method:'POST',body:JSON.stringify(rows)});
+          jobNote('已接收 '+r.received+' 条，新增 '+r.added+' 条，库内共 '+r.history+' 条（含回收站）。');
+          await loadJobs();
+        }catch(error){jobNote(error.message,true)}
+      };
+      function selectTab(tab){if(tab==='market')loadJobs();activeTab=tab;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));['experts','market','reports','notifications','metrics','events','system'].forEach(id=>$(id).classList.toggle('hidden',id!==tab));$('panelTitle').textContent={experts:'专家审核',market:'岗位管理',reports:'内容治理',notifications:'预约通知',metrics:'PMF 数据',events:'用户行为',system:'系统与模型'}[tab]}
       $('connect').onclick=async()=>{const username=$('username').value.trim();const password=$('password').value;if(!username||!password){setNotice('请输入管理员账号和密码。','bad');return}const button=$('connect');button.disabled=true;try{const response=await fetch(apiUrl('/api/v1/admin/login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password}),cache:'no-store'});let body={};try{body=await response.json()}catch{}if(!response.ok)throw new Error(typeof body.detail==='string'?body.detail:`登录失败 (${response.status})`);adminToken=body.access_token||'';$('password').value='';if(!adminToken)throw new Error('登录服务未返回有效会话');await load()}catch(error){adminToken='';$('password').value='';setNotice(error.message||'登录失败','bad')}finally{button.disabled=false}};
-      $('disconnect').onclick=()=>{adminToken='';snapshot={applications:[],reports:[],notifications:[],metrics:null,events:null,config:null,readiness:null,health:null};$('workspace').classList.add('hidden');$('disconnect').disabled=true;setNotice('已退出，登录会话已清除。','ok')};
-      $('refresh').onclick=load;document.querySelectorAll('.tab').forEach(x=>x.onclick=()=>selectTab(x.dataset.tab));['username','password'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter')$('connect').click()}));window.addEventListener('pagehide',()=>{adminToken=''});
+      $('disconnect').onclick=()=>{adminToken='';++jobsRequest;$('jobsList').replaceChildren();jobNote('');selectTab('experts');snapshot={applications:[],reports:[],notifications:[],metrics:null,events:null,config:null,readiness:null,health:null};$('workspace').classList.add('hidden');$('disconnect').disabled=true;setNotice('已退出，登录会话已清除。','ok')};
+      $('refresh').onclick=()=>activeTab==='market'?loadJobs(jobsPage):load();document.querySelectorAll('.tab').forEach(x=>x.onclick=()=>selectTab(x.dataset.tab));['username','password'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter')$('connect').click()}));window.addEventListener('pagehide',()=>{adminToken=''});
     })();
   </script>
 </body>
