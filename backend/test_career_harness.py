@@ -1,0 +1,231 @@
+import asyncio
+import itertools
+import json
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import main
+import career_harness as h
+from state_store import JsonFileStateStore
+
+
+def sample(city="上海", url="https://jobs.example/1"):
+    return main.JobResult(title="AI产品经理", company="测试公司", source="测试源", location=city,
+                          verified_source=True, summary="大模型知识库", url=url)
+
+
+def result(*jobs):
+    return SimpleNamespace(jobs=list(jobs), query_analysis={"ok": True})
+
+
+class HarnessTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = JsonFileStateStore(directory.name + "/state.json", main.default_beta_state)
+        state = main.default_beta_state()
+        user = main.ensure_user(state, "unit-qa", "qa", "weapp")
+        self.uid = user["profile"]["user_id"]
+        user["career_profile"] = {"target_roles": ["AI产品经理"], "cities": ["上海"],
+                                  "years_experience": 3, "years_confirmed": True}
+        user["evidence"] = [{"id": "ev", "action": "搭建知识库检索流程"}]
+        self.store.save(state)
+        self.token = "unit-only-" * 5
+        for name, value in (("_state_store", self.store), ("PINCO_ADMIN_TOKEN", self.token)):
+            mock = patch.object(main, name, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.messages = []
+
+    def say(self, message):
+        self.messages.append(main.Message(id="m%d" % len(self.messages), role="user", content=message))
+        res = asyncio.run(main.chat(main.ChatRequest(user_id=self.uid, messages=self.messages[:])))
+        self.messages.append(main.Message(role="assistant", content=res.response))
+        return res
+
+    def current(self):
+        return self.store.load()["users"][self.uid]["agent_tasks"][0]
+
+    def plan(self, text="按我的背景推荐岗位并给出投递优先级"):
+        kind = main.detect_agentic_task_request(text)
+        with patch.object(main, "llm_chat_with_fallback", return_value=json.dumps({"steps":main.AGENTIC_TASK_PLANS[kind]})):
+            return self.say(text)
+
+    def test_all_permutations_only_canonical_order_accepted(self):
+        for kind, template in main.AGENTIC_TASK_PLANS.items():
+            for ordered in itertools.permutations(template):
+                with patch.object(main, "llm_chat_with_fallback", return_value=json.dumps({"steps":ordered})):
+                    plan, source = main._agent_task_plan_with_source(kind, {}, "test")
+                self.assertEqual(source == "model_validated", list(ordered) == template)
+                self.assertTrue(h.plan_ok({"steps": plan}, template))
+
+    def test_negative_approval_cancel_and_stale_direct_api(self):
+        self.plan()
+        with patch.object(main, "search_jobs") as search, patch.object(main, "llm_chat_with_fallback") as llm:
+            for msg in ("暂不确认", "我还没确认", "确认吗？", "先别重试", "不要继续任务", "确认开始（计划 00000000）"):
+                self.say(msg)
+                self.assertEqual(self.current()["status"], "awaiting_confirmation")
+            task = self.current()
+            self.say("不要执行计划")
+            self.assertEqual(self.current()["status"], "cancelled")
+            with self.assertRaises(main.HTTPException):
+                asyncio.run(main.run_agent_task(task["id"], main.AgentTaskRunRequest(user_id=self.uid)))
+            with self.assertRaises(main.HTTPException):
+                main._save_agent_task(self.uid, task)
+            search.assert_not_called()
+            llm.assert_not_called()
+
+    def test_scope_revisions_and_no_cross_task_approval(self):
+        original = self.plan().agent["task"]["plan_code"]
+        self.say("改成杭州")
+        self.say("确认开始（计划 " + original + "）")
+        self.assertEqual(self.current()["status"], "awaiting_confirmation")
+        code = main.plan_code(self.current())
+        with patch.object(main, "search_jobs", return_value=result(sample("杭州"))) as search:
+            self.say("确认开始（计划 " + code + "）")
+        self.assertEqual(search.call_args.args[0].city, "杭州")
+        self.assertEqual(self.current()["outcome"], "met")
+
+    def test_model_selects_next_tool_with_locked_city_and_years(self):
+        self.plan("按我的背景推荐岗位并排序，想看2个岗位")
+        decisions = ['{"action":"search","index":1}', '{"action":"search","index":0}']
+        with patch.object(main, "llm_chat_with_fallback", side_effect=decisions), patch.object(
+                main, "search_jobs", side_effect=[result(sample("杭州")),result(sample()),result(sample(),sample(url="https://jobs.example/2"))]) as search:
+            reply = self.say("确认开始。")
+        self.assertEqual([c.args[0].query for c in search.call_args_list], ["AI产品经理","大模型产品经理","人工智能产品经理"])
+        self.assertEqual({c.args[0].city for c in search.call_args_list}, {"上海"})
+        self.assertEqual({c.args[0].years_experience for c in search.call_args_list}, {3})
+        self.assertEqual(len(reply.search_results), 2)
+        self.assertEqual(self.current()["outcome"], "met")
+        self.assertIn("补充检索", reply.response)
+
+    def test_untrusted_action_not_executed_and_no_false_completion(self):
+        self.plan()
+        with patch.object(main, "llm_chat_with_fallback", return_value='{"action":"apply","city":"北京"}'), \
+                patch.object(main, "search_jobs", return_value=result(sample("杭州"))) as search:
+            reply = self.say("确认开始")
+        self.assertEqual(search.call_count, 1)
+        self.assertEqual(self.current()["status"], "no_results")
+        self.assertIn("决策失败", reply.response)
+        self.assertNotIn("杭州", str(reply.agent))
+        self.assertEqual(main.get_agent_task_metrics(self.token)["completion_rate"], 0)
+
+    def test_partial_results_and_operator_privacy(self):
+        self.plan("按我的背景推荐岗位并排序，想看10个职位")
+        with patch.object(main, "llm_chat_with_fallback", return_value='{"action":"stop"}'), \
+                patch.object(main, "search_jobs", return_value=result(sample())):
+            reply = self.say("确认开始")
+        self.assertIn("仅核验通过 1", reply.response)
+        data = main.get_career_skills(self.token)
+        self.assertEqual(data["outcomes"]["partial"], 1)
+        raw = json.dumps(data["runs"], ensure_ascii=False)
+        for secret in ("上海", "jobs.example", self.uid, self.current()["id"], "搭建知识库", "AI产品经理"):
+            self.assertNotIn(secret, raw)
+        self.assertIn("model_stop", raw)
+
+    def test_retry_restores_checkpoint_and_masks_provider_errors(self):
+        self.plan()
+        with patch.object(main, "llm_chat_with_fallback", return_value='{"action":"search","index":0}'), \
+                patch.object(main, "search_jobs", side_effect=[result(),RuntimeError("sensitive upstream detail"),result(sample())]) as search:
+            first = self.say("确认开始")
+            self.assertNotIn("sensitive", first.response)
+            self.assertEqual(self.current()["status"], "failed")
+            self.say("重试")
+        self.assertEqual([c.args[0].query for c in search.call_args_list].count("AI产品经理"), 1)
+        self.assertEqual(self.current()["status"], "completed")
+
+    def test_strict_query_does_not_expand(self):
+        self.plan("按我的背景推荐岗位，只搜AI产品经理")
+        with patch.object(main, "llm_chat_with_fallback") as llm, patch.object(main, "search_jobs", return_value=result()) as search:
+            self.say("确认开始")
+        self.assertEqual(search.call_count, 1)
+        llm.assert_not_called()
+
+    def test_resume_repair_and_rejected_text_not_exposed(self):
+        self.plan("针对这个JD改简历：要求掌握知识库检索")
+        def draft(text):
+            return json.dumps({"resume_bullets":[{"text":text,"evidence_ids":["ev"]}]})
+        with patch.object(main, "llm_chat_with_fallback", side_effect=[draft("搭建知识库检索流程，提升90%"),draft("搭建知识库检索流程")]):
+            reply = self.say("确认开始")
+        self.assertEqual(self.current()["status"], "completed")
+        self.assertNotIn("90%", str(reply.agent))
+        self.assertIn("rewrite", str(reply.agent))
+        self.assertIn("搭建知识库", reply.response)
+
+    def test_failed_resume_rewrite_is_not_marked_complete(self):
+        self.plan("针对这个JD改简历：要求掌握知识库检索")
+        with patch.object(main, "llm_chat_with_fallback", return_value='{"resume_bullets":[{"text":"搭建知识库检索流程，提升90%","evidence_ids":["ev"]}]}') as model:
+            reply = self.say("确认开始")
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(self.current()["status"], "no_results")
+        self.assertNotIn("90%", str(reply))
+        self.assertIn("未通过", reply.response)
+
+    def test_skill_auth_conflict_pause_and_resume(self):
+        with self.assertRaises(main.HTTPException):
+            main.get_career_skills("invalid")
+        edit = main.SkillUpdate(guide="给出三项对照", enabled=False, version=1)
+        self.plan()
+        main.set_career_skill("job-research",edit,self.token)
+        with self.assertRaises(main.HTTPException) as stale:
+            main.set_career_skill("job-research",edit,self.token)
+        self.assertEqual(stale.exception.status_code,409)
+        with patch.object(main,"search_jobs") as search:
+            self.assertIn("暂停", self.say("确认开始").response)
+            search.assert_not_called()
+        main.set_career_skill("job-research",main.SkillUpdate(version=2,enabled=True,guide=edit.guide),self.token)
+        with patch.object(main,"search_jobs",return_value=result()), patch.object(main,"llm_chat_with_fallback",return_value='{"action":"stop"}') as llm:
+            self.say("确认开始")
+        self.assertIn(edit.guide,llm.call_args.kwargs["system_prompt"])
+        self.assertEqual(self.current()["skill_versions"]["job-research"],3)
+
+    def test_budget_fail_closed(self):
+        self.plan()
+        with patch.object(h, "RUN_SECONDS", 0), patch.object(main, "search_jobs") as search:
+            self.say("确认开始")
+            search.assert_not_called()
+        self.assertEqual(self.current()["failure"]["code"], "BUDGET_LIMIT")
+
+    def test_independent_reviewer_only_vetoes_and_never_sees_jd(self):
+        self.plan("针对这个JD改简历：机密职位说明")
+        draft = {"resume_bullets":[{"text":"负责搭建知识库检索流程", "evidence_ids":["ev"]},
+                                   {"text":"搭建知识库检索流程", "evidence_ids":["ev"]}]}
+        with patch.object(main, "llm_chat_with_fallback", side_effect=[
+                json.dumps(draft), '{"keep":[],"add":"虚构内容"}']) as llm:
+            reply = self.say("确认开始")
+        self.assertEqual(llm.call_count, 2)
+        self.assertNotIn("机密职位说明", str(llm.call_args))
+        self.assertNotIn("负责搭建", str(reply))
+        self.assertNotIn("虚构内容", str(reply))
+        self.assertIn("搭建知识库检索", reply.response)
+
+    def test_http_session_required_and_workspace_redaction(self):
+        from fastapi.testclient import TestClient
+        self.plan("针对这个JD改简历：不回传的岗位描述")
+        task = self.current()
+        state = self.store.load()
+        user = state["users"][self.uid]
+        session = main.issue_user_session(user)
+        self.store.save(state)
+        api = TestClient(main.app)
+        path = "/api/v1/agent/tasks/" + task["id"]
+        self.assertEqual(api.get(path, params={"user_id":self.uid}).status_code, 401)
+        headers = {"X-Pinco-Session":session}
+        response = api.get(path, params={"user_id":self.uid}, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("inputs",response.json()["task"])
+        self.assertNotIn("inputs",main.serialize_workspace(user)["agent_tasks"][0])
+        self.assertEqual(api.post(path+"/run",json={"user_id":self.uid},headers=headers).status_code,409)
+        self.assertNotEqual(api.get("/api/v1/admin/career-skills").status_code,200)
+
+    def test_model_action_budget_and_no_duplicate_expansion(self):
+        self.plan("按我的背景推荐岗位，给出投递优先级，想看6个岗位")
+        with patch.object(main, "search_jobs", return_value=result()) as search, \
+                patch.object(main,"llm_chat_with_fallback",return_value='{"action":"search","index":0}') as model:
+            self.say("确认开始")
+        self.assertEqual(search.call_count, 3)
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(len({c.args[0].query for c in search.call_args_list}), 3)
+        self.assertEqual(self.current()["status"], "no_results")
