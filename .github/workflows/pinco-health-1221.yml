@@ -1,0 +1,28 @@
+name: Pinco release health check
+on:
+  push:
+    branches: [codex/pinco-health-1221]
+permissions: {}
+jobs:
+  ready:
+    timeout-minutes: 4
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check public release and readiness
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error, time
+          healthy = False
+          for path in ('health', 'ready', 'ready'):
+              try:
+                  with urllib.request.urlopen('https://flask-jk7n-277209-9-1430442234.sh.run.tcloudbase.com/' + path, timeout=50) as response:
+                      data = json.load(response)
+                      sha = data.get('release_sha', '')
+                      print(path, response.status, data.get('status'), data.get('version'), sha if len(sha) == 40 else 'unknown', 'model', data.get('llm', {}).get('online'), 'state', data.get('state', {}).get('online'), 'durable', data.get('state', {}).get('durable'))
+                      if path == 'ready':
+                          healthy = data.get('status') == 'online' and data.get('llm', {}).get('online') and data.get('state', {}).get('online') and data.get('state', {}).get('durable')
+              except Exception as exc:
+                  print(path, type(exc).__name__, getattr(exc, 'code', None))
+              time.sleep(2)
+          if not healthy: raise SystemExit(1)
+          PY
