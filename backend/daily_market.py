@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import signal
+import socket
+from urllib.error import URLError
 from urllib.parse import urlencode, urlsplit
 import time
 from urllib.request import Request, build_opener
@@ -80,10 +82,21 @@ def credentials():
 
 
 def publish(rows):
-    request = Request(ENDPOINT, data=json.dumps(rows, ensure_ascii=False).encode("utf8"),
-                      headers={"Content-Type": "application/json", **credentials()})
-    with build_opener(refresh_jobs.NoRedirect).open(request, timeout=25) as resp:
-        receipt = json.load(resp)
+    # A lost response can follow a successful commit. Replay the exact observations
+    # once: the server merges by canonical job key and the original checked_at.
+    payload = json.dumps(rows, ensure_ascii=False).encode("utf8")
+    for attempt in range(2):
+        request = Request(ENDPOINT, data=payload,
+                          headers={"Content-Type": "application/json", **credentials()})
+        try:
+            with build_opener(refresh_jobs.NoRedirect).open(request, timeout=90) as resp:
+                receipt = json.load(resp)
+            break
+        except (TimeoutError, socket.timeout, URLError) as exc:
+            if attempt or not isinstance(getattr(exc, "reason", exc), (TimeoutError, socket.timeout)):
+                raise
+            print("Market receipt timed out; retrying unchanged observations once.", file=sys.stderr)
+            time.sleep(5)
     if receipt.get('received') != len(rows):
         raise RuntimeError("incomplete market import receipt")
     return {key: receipt.get(key) for key in ("received", "eligible", "history")}
