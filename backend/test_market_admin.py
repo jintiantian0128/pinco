@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import io
 import json
 import os
 import sys
@@ -6,6 +7,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch, Mock
+from urllib.error import HTTPError
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -67,6 +69,36 @@ class MarketTests(unittest.TestCase):
             self.assertEqual(self.api.post("/api/v1/jobs/search", json=dict(query="AI产品经理", platforms="zhaopin",
                                                                           refresh=True)).json()["total"], 0)
         self.assertEqual(self.change(deleted, "restore")["state"], "hidden")
+
+    def test_replay_after_commit_and_503_preserves_job_and_counts(self):
+        client = TestClient(main.app)
+        job = dict(self.job, url=self.job["url"].replace("001", "003"))
+        payloads, receipts = [], []
+
+        def submit(request, timeout):
+            payloads.append(request.data)
+            response = client.post(self.path + "/import", content=request.data,
+                                   headers=dict(request.header_items()))
+            self.assertEqual(response.status_code, 200)
+            receipts.append(response.json())
+            if len(receipts) == 1:
+                raise HTTPError(request.full_url, 503, "receipt unavailable", {}, None)
+            return io.BytesIO(response.content)
+
+        with patch.dict(os.environ, PINCO_MARKET_IMPORT_TOKEN="collector"), \
+                patch.object(daily_market, "build_opener") as opener, \
+                patch.object(daily_market, "time"):
+            opener.return_value.open.side_effect = submit
+            receipt = daily_market.publish([job])
+
+        self.assertEqual(receipt, {"received": 1, "eligible": 2, "history": 2})
+        self.assertEqual([entry["added"] for entry in receipts], [1, 0])
+        self.assertEqual(payloads, [payloads[0]] * 2)
+        self.assertEqual(len(self.get()), 2)
+        stored = next(row for row in self.get() if row["url"] == job["url"])
+        self.assertEqual(stored["first_seen"], job["checked_at"])
+        self.assertEqual(stored["checked_at"], job["checked_at"])
+        self.assertEqual(stored["detail_at"], job["checked_at"])
 
     def test_expired_and_blocked_require_explicit_recheck(self):
         with patch.object(market, "snapshot", return_value=[dict(self.job, checked_at=(self.now-timedelta(days=26)).isoformat())]):

@@ -48,6 +48,14 @@ class MarketDeliveryTests(TestCase):
             daily_market.publish(self.rows)
         self.assertEqual(self.send.call_count, 2)
 
+    def test_service_unavailable_is_bounded(self):
+        self.send.side_effect = [HTTPError(daily_market.ENDPOINT, 503, "unavailable", {}, None)
+                                 for _ in range(2)]
+        with self.assertRaises(HTTPError) as error:
+            daily_market.publish(self.rows)
+        self.assertEqual(error.exception.code, 503)
+        self.assertEqual(self.send.call_count, 2)
+
     def test_rejected_or_incomplete_import_is_not_replayed(self):
         self.send.side_effect = HTTPError(daily_market.ENDPOINT, 403, "denied", {}, None)
         with self.assertRaises(HTTPError):
@@ -58,6 +66,18 @@ class MarketDeliveryTests(TestCase):
         with self.assertRaises(RuntimeError):
             daily_market.publish(self.rows)
         self.assertEqual(self.send.call_count, 2)
+
+    def test_receipt_requires_all_three_consistent_integer_counts(self):
+        valid = {"received": 1, "eligible": 0, "history": 1}
+        for receipt in ({"received": 1}, dict(valid, eligible=None), dict(valid, history=-1),
+                        dict(valid, received=True), dict(valid, history="1"),
+                        dict(valid, eligible=2), []):
+            with self.subTest(receipt=receipt):
+                self.send.reset_mock()
+                self.send.return_value = io.BytesIO(json.dumps(receipt).encode())
+                with self.assertRaisesRegex(RuntimeError, "incomplete market import receipt"):
+                    daily_market.publish(self.rows)
+                self.assertEqual(self.send.call_count, 1)
 
     def test_each_city_is_searched_for_each_role_family(self):
         calls = []
