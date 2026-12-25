@@ -3,21 +3,33 @@ import itertools
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import main
 import career_harness as h
+import market
+import market_admin
 from state_store import JsonFileStateStore
 
 
 def sample(city="上海", url="https://jobs.example/1"):
     return main.JobResult(title="AI产品经理", company="测试公司", source="测试源", location=city,
-                          verified_source=True, summary="大模型知识库", url=url)
+                          verified_source=True, summary="大模型知识库", url=url, retrieved_at=main.now_iso())
 
 
 def result(*jobs):
     return SimpleNamespace(jobs=list(jobs), query_analysis={"ok": True})
+
+
+def indexed_fixture(suffix, city="上海", title="AI产品经理", checked_at=None):
+    now = datetime.now(market.TZ)
+    row = market.validate(dict(platform="zhaopin", url=f"https://www.zhaopin.com/jobdetail/C10{suffix}.htm",
+        status="detail", checked_at=checked_at or now.isoformat(), title=title,
+        company="示例科技", location=city, summary="大模型知识库与产品设计"), now)
+    job = main.JobResult(**market.matching([row], "AI产品", "", market.SITES, now)[0])
+    return row, job
 
 
 class HarnessTests(unittest.TestCase):
@@ -108,11 +120,11 @@ class HarnessTests(unittest.TestCase):
         self.plan("按我的背景推荐岗位并排序，想看2个岗位")
         self.assertEqual(self.current()["inputs"]["city"], "上海、深圳")
         alias = sample("Shanghai, China", "https://jobs.example/alias").model_copy(update={"source_status":"provider_listing", "source_city":"Shanghai"})
-        index = sample("深圳·南山区", "https://jobs.example/index").model_copy(update={"source_status":"indexed_detail"})
+        index_row, index = indexed_fixture("C5INDEX", "深圳·南山区")
         country = sample("Beijing, 上海", "https://jobs.example/country").model_copy(update={"source_status":"provider_listing", "source_city":"Beijing"})
         missing = sample("地点见来源页, 上海", "https://jobs.example/missing").model_copy(update={"source_status":"provider_listing"})
         wrong = sample("杭州", "https://jobs.example/wrong").model_copy(update={"source_status":"listing_signals_verified"})
-        with patch.object(main, "search_jobs", return_value=result(alias,index,country,missing,wrong)) as search, \
+        with patch.object(main, "current_market", return_value=[index_row]), patch.object(main, "search_jobs", return_value=result(alias,index,country,missing,wrong)) as search, \
                 patch.object(main, "llm_chat_with_fallback", return_value='{"action":"stop"}'):
             reply = self.say("确认开始")
         self.assertEqual(search.call_args.args[0].city, "上海、深圳")
@@ -131,10 +143,10 @@ class HarnessTests(unittest.TestCase):
         self.store.save(state)
         self.plan("按我的背景推荐岗位并排序，想看2个岗位")
         self.assertEqual(self.current()["inputs"]["city"], "上海、远程")
-        local = sample("上海", "https://jobs.example/local").model_copy(update={"source_status":"indexed_detail"})
-        remote = sample("居家办公", "https://jobs.example/remote").model_copy(update={"source_status":"indexed_detail"})
-        wrong = sample("杭州", "https://jobs.example/wrong").model_copy(update={"source_status":"indexed_detail"})
-        with patch.object(main, "search_jobs", return_value=result(local,remote,wrong)) as search, \
+        local_row, local = indexed_fixture("C5LOCAL", "上海")
+        remote_row, remote = indexed_fixture("C5REMOTE", "居家办公")
+        wrong_row, wrong = indexed_fixture("C5WRONG", "杭州")
+        with patch.object(main, "current_market", return_value=[local_row,remote_row,wrong_row]), patch.object(main, "search_jobs", return_value=result(local,remote,wrong)) as search, \
                 patch.object(main, "llm_chat_with_fallback", return_value='{"action":"stop"}'):
             reply = self.say("确认开始")
         self.assertIsNone(search.call_args.args[0].city)
@@ -176,6 +188,96 @@ class HarnessTests(unittest.TestCase):
             self.say("重试")
         self.assertEqual([c.args[0].query for c in search.call_args_list].count("AI产品经理"), 1)
         self.assertEqual(self.current()["status"], "completed")
+
+    def test_resume_checkpoint_rechecks_current_market_before_budgeted_search(self):
+        self.plan("按我的背景推荐岗位并排序，想看8个岗位")
+        ar,a=indexed_fixture("A")
+        br,b=indexed_fixture("B")
+        cr,c=indexed_fixture("C")
+        dr,d=indexed_fixture("D",title="AI产品经理旧描述")
+        mr,missing=indexed_fixture("MISSING")
+        er,e=indexed_fixture("E")
+        ext=sample("上海","https://jobs.example/external").model_copy(update={"source_status":"provider_listing","source_city":"上海"})
+        managed=sample("上海",e.url+"?tracking=old").model_copy(update={"source_status":"listing_signals_verified","source_city":"上海"})
+        current=[ar,br,cr,dr,mr]
+        updated_row,updated=indexed_fixture("D",title="AI产品经理新描述")
+        gr,g=indexed_fixture("G")
+        with patch.object(main,"current_market",side_effect=lambda *_:current), \
+                patch.object(main,"search_jobs",side_effect=[result(a,b,c,d,missing,ext,managed),RuntimeError("synthetic interruption"),result(updated,g)]) as search, \
+                patch.object(main,"llm_chat_with_fallback",side_effect=['{"action":"search","index":0}','{"action":"search","index":0}','{"action":"stop"}']):
+            self.say("确认开始")
+            self.assertEqual(self.current()["status"],"failed")
+            self.assertEqual(len(self.current()["search_checkpoint"]["candidates"]),7)
+            current[:]=[ar,dict(br,status="closed"),dict(cr,checked_at=(datetime.now(market.TZ)-timedelta(hours=49)).isoformat()),updated_row,dict(er,status="closed"),gr]
+            reply=self.say("重试")
+        self.assertEqual(search.call_count,3)
+        task=self.current()
+        self.assertEqual(task["status"],"completed")
+        self.assertEqual(task["outcome"],"partial")
+        got={j["url"]:j for j in reply.search_results}
+        self.assertEqual(set(got),{a.url,ext.url,updated.url,g.url})
+        self.assertEqual(got[updated.url]["title"],"AI产品经理新描述")
+        self.assertNotIn("旧描述",str(reply.agent))
+        self.assertTrue(any(t.get("event")=="checkpoint_revalidated" for t in task["trace"]))
+
+    def test_failed_verify_rechecks_completed_rank_without_replaying_fetch(self):
+        self.plan("按我的背景推荐岗位并排序，想看2个岗位")
+        ar,a=indexed_fixture("FINAL-A")
+        br,b=indexed_fixture("FINAL-B")
+        with patch.object(main,"current_market",side_effect=[[ar,br],RuntimeError("synthetic inventory unavailable"),[ar,dict(br,status="closed")]]) as inventory, \
+                patch.object(main,"search_jobs",return_value=result(a,b)) as search:
+            first=self.say("确认开始")
+            failed=self.current()
+            self.assertEqual(failed["status"],"failed")
+            self.assertEqual(failed["failure"]["step_id"],"verify")
+            self.assertIn("rank",failed["outputs"])
+            self.assertNotIn("verify",failed["outputs"])
+            self.assertNotIn("synthetic inventory unavailable",first.response)
+            self.assertNotIn(b.url,str(first.agent))
+            reply=self.say("重试")
+        self.assertEqual(search.call_count,1)
+        self.assertEqual(inventory.call_count,3)
+        self.assertEqual(self.current()["status"],"completed")
+        self.assertEqual(self.current()["outcome"],"partial")
+        self.assertEqual([j["url"] for j in reply.search_results],[a.url])
+        self.assertNotIn(b.url,str(reply.agent))
+
+    def test_current_admin_hidden_blocked_and_unverified_reject_even_external(self):
+        rows=[]; candidates=[]
+        now=datetime.now(market.TZ)
+        for status in ("hidden","blocked","unverified"):
+            row,job=indexed_fixture("STATE-"+status)
+            history=market.history({},[row],now)
+            record=history[market.identity(row["url"])]
+            if status=="hidden": record["control"]="hidden"
+            else: record["status"]=status
+            rows.extend(market_admin.visible_index(history,now))
+            candidates.extend([job.model_dump(),sample("上海",job.url+"?tracking=1").model_copy(update={"source_status":"listing_signals_verified","source_city":"上海"}).model_dump()])
+        with patch.object(main,"current_market",return_value=rows):
+            self.assertEqual(main._revalidate_market_candidates(candidates,"上海"),[])
+
+    def test_external_candidates_require_current_nonnegative_evidence(self):
+        now=datetime.now(market.TZ)
+        cases=[
+            ("fresh", "provider_listing", main.now_iso(), True),
+            ("fresh-offset", "listing_signals_verified", now.isoformat(), True),
+            ("old", "provider_listing", (now-timedelta(hours=49)).isoformat(), False),
+            ("old-naive", "listing_signals_verified", (datetime.utcnow()-timedelta(days=5)).isoformat(), False),
+            ("invalid", "provider_listing", "not-a-date", False),
+            ("date-only", "provider_listing", now.date().isoformat(), False),
+            ("missing", "provider_listing", None, False),
+            ("future", "listing_signals_verified", (now+timedelta(hours=1)).isoformat(), False),
+            ("expired", "expired", now.isoformat(), False),
+            ("unreachable", "unreachable", now.isoformat(), False),
+            ("legacy", "source_link_only", None, True),
+        ]
+        jobs=[sample("上海","https://jobs.example/"+name).model_copy(update={"source_status":status,
+               "retrieved_at":observed, "source_city":"上海"}).model_dump() for name,status,observed,_ in cases]
+        with patch.object(main,"current_market",return_value=[]):
+            checked=main._revalidate_market_candidates(jobs,"上海")
+        self.assertEqual({j["url"] for j in checked},{"https://jobs.example/"+n for n,_,_,keep in cases if keep})
+        for j in checked:
+            self.assertEqual(j["retrieved_at"],next(x["retrieved_at"] for x in jobs if x["url"]==j["url"]))
 
     def test_strict_query_does_not_expand(self):
         self.plan("按我的背景推荐岗位，只搜AI产品经理")
