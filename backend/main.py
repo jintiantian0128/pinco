@@ -6625,6 +6625,78 @@ def detect_agentic_task_request(text: str) -> Optional[str]:
     return None
 
 
+def _extract_task_jd(text, allow_plain=False, explicit=False):
+    """Separate a user-supplied job description from the task command."""
+    body = str(text or "").strip()
+    marker = re.match(r"^\[agent_jd_resume\]\s*[:：]?\s*", body, re.I)
+    if marker:
+        body = body[marker.end():].strip()
+        explicit = True
+    else:
+        parts = re.split(r"[:：\n]", body, maxsplit=1)
+        if len(parts) == 2 and re.fullmatch(r"(?:JD要求|岗位要求|任职要求)", parts[0].strip(), re.I):
+            body = "任职要求：" + parts[1].strip()
+            explicit = True
+        elif len(parts) == 2 and (detect_agentic_task_request(parts[0]) == "jd_resume"
+                or re.fullmatch(r"(?:JD(?:正文|原文)?|岗位JD|职位描述原文)", parts[0].strip(), re.I)):
+            body = parts[1].strip()
+            explicit = True
+    body = body.strip(" \t\r\n：:，,。！!")
+    compact = re.sub(r"\s+", "", body).lower()
+    if not compact or compact in (harness.APPROVE | harness.RESUME | harness.CANCEL):
+        return ""
+    if (re.fullmatch(r"https?://\S+", body, re.I)
+            or re.fullmatch(r"(?:这个|这份)?(?:jd|职位描述|岗位描述|岗位要求|任职要求|岗位职责|职位说明)", compact)
+            or re.fullmatch(r"(?:暂时|我)?(?:还)?(?:没(?:有(?:提供)?|提供|找到)?|尚未提供|未提供|不知道|不确定|暂无|待补充|稍后|待会儿|好的?|可以|确认|开始)(?:jd|职位描述|岗位描述)?", compact)
+            or re.fullmatch(r"(?:请|帮我|麻烦你?)?(?:改一下|改简历|优化简历|继续|重写|改得更好|改成|修改|调整条件)", compact)):
+        return ""
+    if re.match(r"^(?:我(?!们希望你)|请帮我|帮我|麻烦你|希望你帮我|请给我|请优化|请改写|请修改|请重写|优化简历|改简历|突出|按(?:这个|这份)?jd改简历|针对(?:这个|这份)?jd改简历)", compact):
+        return ""
+    label = re.fullmatch(r"(?:jd要求|岗位职责|职位描述|岗位描述|任职要求|岗位要求|任职资格|工作内容)[:：](.+)", body, re.I)
+    if label:
+        payload = label.group(1).strip()
+        if re.fullmatch(r"https?://\S+|无|暂无|不知道|待补充|未提供", payload, re.I):
+            return ""
+
+    # Require a concrete duty or requirement statement, not merely a subject,
+    # a task marker, a job title, or a generic request to improve a resume.
+    # The statement may be short, and may follow a pasted title or JD section.
+    evidence = re.search(
+        r"(?:^|[\n。；;，,])\s*[-•*\d.、\s]*(?:(?:jd要求|岗位职责|职位描述|岗位描述|任职要求|岗位要求|任职资格|工作内容)\s*[:：]\s*|(?:你将|你需要|我们希望你)?(?:负责|要求|掌握|熟悉|具备|需具备|具有|参与|承担|设计|开发|维护)\s*[:：]?\s*)[^\s。；;，,：:]+",
+        body, re.I)
+    if not evidence:
+        evidence = re.search(r"(?:^|[\n。；;，,])\s*[-•*\d.、\s]*(?:\d+年(?:以上|及以上).{0,40}经验|(?:本科|硕士|博士|大专)(?:及以上|学历))", body)
+    if not evidence or re.search(r"[？?]\s*$|(?:我想|我的经历|我负责|帮我(?:改|优化|设计|写))", body):
+        return ""
+    if not explicit and not allow_plain:
+        return ""
+    return body[:7000]
+
+
+def _stored_task_jd(task):
+    inputs = task.get("inputs") or {}
+    return _extract_task_jd(inputs.get("jd_text"), allow_plain=True, explicit=inputs.get("jd_body_supplied") is True)
+
+
+def _reset_jd_input_task(task, body):
+    # Reconfirm new source material; prior analysis and approvals do not carry across.
+    inputs = task.setdefault("inputs", {})
+    inputs["jd_text"] = body
+    inputs["jd_body_supplied"] = bool(body)
+    task["steps"] = [{**step, "status": "pending", "attempts": 0} for step in AGENTIC_TASK_PLANS["jd_resume"]]
+    task["outputs"] = {}
+    for key in ("approved_at", "outcome", "search_checkpoint", "evidence_version", "completed_at"):
+        task.pop(key, None)
+    task["failure"] = None
+    task["missing_inputs"] = [] if body else ["真实岗位 JD 或明确的职责/要求"]
+    if body:
+        task.pop("next_input", None)
+        task["status"] = "awaiting_confirmation"
+    else:
+        task["next_input"] = "jd_text"
+        task["status"] = "awaiting_input"
+
+
 def _agent_task_plan_with_source(task_type: str, user: Dict[str, Any], user_request: str) -> tuple[List[Dict[str, str]], str]:
     """Ask the model for a bounded plan and report whether it was model-validated or fixed recovery."""
     fixed = AGENTIC_TASK_PLANS[task_type]
@@ -6957,6 +7029,15 @@ async def _execute_agent_task(user_id: str, task: Dict[str, Any], user: Dict[str
     if (not harness.plan_ok(task, AGENTIC_TASK_PLANS[task["type"]])
             or any(not item["enabled"] for item in skills)):
         raise HTTPException(status_code=409, detail="计划步骤已失效或能力已停用，请重新发起任务。")
+    if task.get("type") == "jd_resume":
+        body = _stored_task_jd(task)
+        if not body:
+            _reset_jd_input_task(task, "")
+            harness.trace(task, "missing_jd", "context")
+            _save_agent_task(user_id, task)
+            return task
+        task["inputs"]["jd_text"] = body
+        task["inputs"]["jd_body_supplied"] = True
     if task.get("type") == "jd_resume" and task.get("evidence_version") != evidence_version(user):
         # A revised or forgotten CV invalidates any saved analysis and all derived outputs.
         for step in task["steps"]:
@@ -7109,6 +7190,9 @@ def plan_code(task):
 
 def safe_task_outputs(task):
     # Never send rejected drafts, raw evidence, or unverified tool results to the chat client.
+    if (task.get("type") == "jd_resume" and task.get("status") not in {"completed", "no_results"}
+            and not _stored_task_jd(task)):
+        return {}
     verified = (task.get("outputs") or {}).get("verify")
     if not verified:
         return {}
@@ -7148,6 +7232,8 @@ def render_agent_task_result(task: Dict[str, Any]) -> str:
             return "我先停在信息校验这一步，不会替你猜岗位。为了继续推荐，想先确认一个问题：你最想优先了解哪类岗位？例如 AI 产品经理、AI 产品运营；还没想好也可以直接说“不确定”，我们先一起梳理方向。"
         if next_input == "city":
             return "岗位方向已经有了。为了筛选更有用的候选，再确认一项：你希望在哪个城市找？也可以回复“远程”或“暂不限定”。"
+        if next_input == "jd_text":
+            return "请把真实岗位 JD 的职责或任职要求粘贴给我；只有岗位名称、链接或‘改简历’指令还不够。收到后先让你确认，再开始。"
         if next_input == "resume_or_evidence":
             return "我还没有能可靠改写的经历材料。你可以上传一份旧简历，或先到求职证据库确认一条项目经历；在有真实依据前，我不会替你编简历内容。"
         missing = "、".join(task.get("missing_inputs", []))
@@ -7266,6 +7352,34 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                 recent = False
             if recent:
                 return ChatResponse(response="任务仍在执行，已保留当前进度，无需重复提交。")
+        if (pending_task and pending_task.get("type") == "jd_resume"
+                and pending_task.get("status") != "running"
+                and not _stored_task_jd(pending_task)
+                and task_request_type in (None, "jd_resume") and action != "cancel"):
+            body = _extract_task_jd(latest_user_text, allow_plain=True)
+            if body:
+                _reset_jd_input_task(pending_task, body)
+                harness.trace(pending_task, "jd_supplied", "context")
+                _save_agent_task(request.user_id, pending_task)
+                return ChatResponse(response="已记录你补充的岗位职责/要求。请确认按这份内容和你的真实经历优化简历，回复「确认开始」。",
+                    agent={"intent": "jd_resume", "next_action": "等待确认", "task": public_agent_task(pending_task)})
+            # Keep the waiting task while letting unrelated career questions use ordinary chat.
+            insufficient = (task_request_type == "jd_resume" or action in {"approve", "resume"}
+                or re.fullmatch(r"https?://\S+", latest_user_text.strip(), re.I)
+                or re.fullmatch(r"(?:岗位(?:名称)?[:：])?[^，。；;：:？?]{1,40}(?:产品经理|产品专家|工程师|运营(?:专员)?|设计师|实习生|项目经理)", latest_compact)
+                or re.fullmatch(r"(?:我)?(?:暂时|目前)?(?:还)?(?:没(?:有(?:提供)?|提供|找到)?|尚未提供|未提供|不知道|不确定|暂无|待补充|稍后|待会儿|先等等|等等|暂停|改一下|改成|修改|调整条件)(?:jd|职位描述|岗位描述)?[。！!]?", latest_compact))
+            if insufficient:
+                if pending_task.get("status") != "awaiting_input" or pending_task.get("next_input") != "jd_text":
+                    _reset_jd_input_task(pending_task, "")
+                    harness.trace(pending_task, "missing_jd", "context")
+                    _save_agent_task(request.user_id, pending_task)
+                return ChatResponse(response=render_agent_task_result(pending_task),
+                    agent={"intent": "jd_resume", "next_action": "等待真实JD", "task": public_agent_task(pending_task)})
+            pending_task = None  # Ordinary chat does not supersede the saved waiting task.
+        if (pending_task and pending_task.get("type") == "jd_resume" and task_request_type == "jd_resume"
+                and not _extract_task_jd(latest_user_text)):
+            return ChatResponse(response="这项任务已保留上次提供的JD。若要继续请确认当前计划，若要更换请粘贴新的岗位职责或任职要求。",
+                agent={"intent": "jd_resume", "next_action": "保留原JD", "task": public_agent_task(pending_task)})
         if (pending_task and pending_task["status"] == "awaiting_confirmation" and action == "resume"):
             return ChatResponse(response="这份计划尚未确认。请核对计划后回复「确认开始」。")
         if pending_task and not task_request_type and action in {"hold", "cancel"}:
@@ -7292,9 +7406,16 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                         pending_task["outputs"]["context"].update(role=revised["role"], city=revised["city"])
                 affected_steps = {"search", "rank", "verify"}
             else:
-                pending_task.setdefault("inputs", {})["jd_text"] = latest_user_text[:7000]
-                pending_task["inputs"]["request"] = latest_user_text[:8000]
-                affected_steps = {"analyze", "verify", "save"}
+                revision_text = re.sub(r"^(?:改成|换成|修改(?:JD)?|调整条件|改一下)\s*[:：]?\s*", "", latest_user_text.strip(), flags=re.I)
+                body = _extract_task_jd(revision_text, allow_plain=True)
+                if not body:
+                    return ChatResponse(response="原JD已保留。若要修改，请粘贴新的岗位职责或任职要求。",
+                        agent={"intent": "jd_resume", "next_action": "等待新JD", "task": public_agent_task(pending_task)})
+                _reset_jd_input_task(pending_task, body)
+                harness.trace(pending_task, "revised")
+                _save_agent_task(request.user_id, pending_task)
+                return ChatResponse(response="已更新本任务JD，请重新确认后继续。回复「确认开始」。",
+                    agent={"intent": "jd_resume", "next_action": "等待确认", "task": public_agent_task(pending_task)})
             for step in pending_task.get("steps", []):
                 if step.get("id") in affected_steps:
                     if step.get("status") in {"completed", "failed"}:
@@ -7438,7 +7559,8 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                 return ChatResponse(response="这项任务能力已暂停，未调用工具。请稍后再试。")
             task_inputs: Dict[str, Any] = {"request": latest_user_text[:8000]}
             if task_request_type == "jd_resume":
-                task_inputs["jd_text"] = latest_user_text[:7000]
+                task_inputs["jd_text"] = _extract_task_jd(latest_user_text)
+                task_inputs["jd_body_supplied"] = bool(task_inputs["jd_text"])
             else:
                 profile = user_snapshot.get("career_profile") or {}
                 memory = user_snapshot.get("career_memory") or {}
@@ -7446,13 +7568,18 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                 task_inputs["years"] = extracted.get("years")
                 task_inputs["role"] = extracted.get("role") or "、".join(profile.get("target_roles") or []) or str((memory.get("target_role") or {}).get("value") or "")
                 task_inputs["city"] = extracted.get("city") or "、".join(profile.get("cities") or []) or str((memory.get("target_city") or {}).get("value") or "")
-            try:
-                plan, plan_source = await asyncio.to_thread(_agent_task_plan_with_source, task_request_type, user_snapshot, latest_user_text)
-            except Exception as plan_error:
-                print(f"[Agent task] planner used fixed plan after failure: {type(plan_error).__name__}")
-                plan = deepcopy(AGENTIC_TASK_PLANS[task_request_type])
-                plan = [{**step, "status": "pending"} for step in plan]
-                plan_source = "fixed_recovery_plan"
+            missing_jd = task_request_type == "jd_resume" and not task_inputs["jd_text"]
+            if missing_jd:
+                plan = [{**step, "status": "pending", "attempts": 0} for step in AGENTIC_TASK_PLANS["jd_resume"]]
+                plan_source = "fixed_missing_input"
+            else:
+                try:
+                    plan, plan_source = await asyncio.to_thread(_agent_task_plan_with_source, task_request_type, user_snapshot, latest_user_text)
+                except Exception as plan_error:
+                    print(f"[Agent task] planner used fixed plan after failure: {type(plan_error).__name__}")
+                    plan = deepcopy(AGENTIC_TASK_PLANS[task_request_type])
+                    plan = [{**step, "status": "pending"} for step in plan]
+                    plan_source = "fixed_recovery_plan"
             task = {
                 "id": f"task-{uuid.uuid4().hex[:14]}",
                 "type": task_request_type,
@@ -7470,8 +7597,13 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                 "updated_at": now_iso(),
                 "conversation_message_id": next((msg.id for msg in reversed(request.messages) if msg.role == "user" and not msg.transient), None),
             }
+            if missing_jd:
+                _reset_jd_input_task(task, "")
             harness.trace(task, "plan" if plan_source == "model_validated" else "fixed_plan")
             _save_agent_task(request.user_id, task)
+            if missing_jd:
+                return ChatResponse(response=render_agent_task_result(task), agent={"intent": task_request_type,
+                    "next_action": "等待真实JD", "task": public_agent_task(task)})
             task_lines = "\n".join(f"{index + 1}. {step['title']}（产出：{step['expected_output']}）" for index, step in enumerate(plan))
             need_note = "\n\n执行前我会先检查画像中的目标岗位和城市；如果缺失，会停下来只补必要信息。你也可以在确认前直接说要调整的岗位/城市。" if task_request_type == "job_recommendation" else "\n\n简历草稿只会引用你已确认的职业证据；没有证据支撑的内容会作为缺口，不会写成你的经历。"
             if task_request_type == "job_recommendation":
