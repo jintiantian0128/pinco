@@ -23,11 +23,30 @@ concurrency:
 
 jobs:
   verify:
-    if: github.event_name == 'push' || github.event.inputs.confirm_deploy == 'deploy'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm_deploy == 'deploy'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
     steps:
+      - name: Validate the exact production ref and confirmation
+        env:
+          CONFIRM_DEPLOY: ${{ github.event.inputs.confirm_deploy }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Only the exact main branch can deploy."
+            exit 1
+          fi
+          case "$GITHUB_EVENT_NAME" in
+            push) ;;
+            workflow_dispatch)
+              if [ "$CONFIRM_DEPLOY" != deploy ]; then
+                echo "::error::Type deploy exactly to confirm deployment."
+                exit 1
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
+
       - name: Check out the exact deployment revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -70,7 +89,7 @@ jobs:
         run: docker build --file backend/Dockerfile --tag "pinco-backend:${GITHUB_SHA}" backend
 
   deploy:
-    if: github.event_name == 'push' || github.event.inputs.confirm_deploy == 'deploy'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.event.inputs.confirm_deploy == 'deploy'))
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30

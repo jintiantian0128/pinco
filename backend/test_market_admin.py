@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import io
 import json
 import os
 import sys
@@ -6,6 +7,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch, Mock
+from urllib.error import HTTPError
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -67,6 +69,91 @@ class MarketTests(unittest.TestCase):
             self.assertEqual(self.api.post("/api/v1/jobs/search", json=dict(query="AI产品经理", platforms="zhaopin",
                                                                           refresh=True)).json()["total"], 0)
         self.assertEqual(self.change(deleted, "restore")["state"], "hidden")
+
+    def test_replay_after_commit_and_503_preserves_job_and_counts(self):
+        client = TestClient(main.app)
+        job = dict(self.job, url=self.job["url"].replace("001", "003"))
+        payloads, receipts = [], []
+
+        def submit(request, timeout):
+            payloads.append(request.data)
+            response = client.post(self.path + "/import", content=request.data,
+                                   headers=dict(request.header_items()))
+            self.assertEqual(response.status_code, 200)
+            receipts.append(response.json())
+            if len(receipts) == 1:
+                raise HTTPError(request.full_url, 503, "receipt unavailable", {}, None)
+            return io.BytesIO(response.content)
+
+        with patch.dict(os.environ, PINCO_MARKET_IMPORT_TOKEN="collector"), \
+                patch.object(daily_market, "build_opener") as opener, \
+                patch.object(daily_market, "time"):
+            opener.return_value.open.side_effect = submit
+            receipt = daily_market.publish([job])
+
+        self.assertEqual(receipt, {"received": 1, "eligible": 2, "history": 2})
+        self.assertEqual([entry["added"] for entry in receipts], [1, 0])
+        self.assertEqual(payloads, [payloads[0]] * 2)
+        self.assertEqual(len(self.get()), 2)
+        stored = next(row for row in self.get() if row["url"] == job["url"])
+        self.assertEqual(stored["first_seen"], job["checked_at"])
+        self.assertEqual(stored["checked_at"], job["checked_at"])
+        self.assertEqual(stored["detail_at"], job["checked_at"])
+
+    def test_replay_keeps_hidden_and_closed_jobs_out_of_live_search(self):
+        active = self.job
+        hidden = dict(active, url=active['url'].replace('001', '002'))
+        closed = dict(active, url=active['url'].replace('001', '003'))
+        new = dict(active, url=active['url'].replace('001', '004'),
+                   checked_at=(self.now - timedelta(minutes=30)).isoformat())
+        closure = dict(closed, status='closed', checked_at=(self.now - timedelta(hours=1)).isoformat())
+        self.assertEqual(self.api.post(self.path + '/import', json=[hidden, closed]).status_code, 200)
+        self.change(next(row for row in self.get() if row['url'] == hidden['url']), 'hide')
+        self.assertEqual(self.api.post(self.path + '/import', json=[closure]).status_code, 200)
+        initial = next(row for row in self.get('active') if row['url'] == active['url'])
+        client = TestClient(main.app)
+        payloads, receipts, snapshots = [], [], []
+        live = [dict(title='AI产品经理招聘_示例科技招聘 - 智联招聘', url=row['url'] + '?via=feed',
+                     snippet='上海 岗位职责 产品设计') for row in (hidden, closed)]
+
+        def submit(request, timeout):
+            payloads.append(request.data)
+            response = client.post(self.path + '/import', content=request.data, headers=dict(request.header_items()))
+            self.assertEqual(response.status_code, 200, response.text)
+            receipts.append(response.json())
+            search = client.post('/api/v1/jobs/search', json=dict(query='AI产品经理', city='上海',
+                                                                 platforms='zhaopin', refresh=True))
+            self.assertEqual(search.status_code, 200, search.text)
+            result = search.json()
+            self.assertEqual(result['total'], 2)
+            self.assertEqual({job['url'] for job in result['jobs']}, {active['url'], new['url']})
+            self.assertTrue(all(job['source_status'] == 'indexed_detail' for job in result['jobs']))
+            snapshots.append({row['url']: row for row in self.get()})
+            if len(receipts) == 1:
+                raise HTTPError(request.full_url, 503, 'receipt unavailable', {}, None)
+            return io.BytesIO(response.content)
+
+        # B is operator-hidden; C is a stale detail older than its confirmed closure.
+        # A retry repeats the same evidence rather than creating a fresh observation.
+        with patch.dict(os.environ, PINCO_MARKET_IMPORT_TOKEN='collector'), \
+                patch.object(daily_market, 'build_opener') as opener, \
+                patch.object(daily_market, 'time'), \
+                patch.object(main, '_baidu_search_jobs', return_value=live) as discover:
+            opener.return_value.open.side_effect = submit
+            receipt = daily_market.publish([active, hidden, closed, new])
+
+        self.assertEqual(discover.call_count, 2)
+        self.assertEqual(receipt, {'received': 4, 'eligible': 2, 'history': 4})
+        self.assertEqual([item['added'] for item in receipts], [1, 0])
+        self.assertEqual(payloads, [payloads[0]] * 2)
+        for snapshot in snapshots:
+            self.assertEqual(snapshot[hidden['url']]['state'], 'hidden')
+            self.assertEqual(snapshot[closed['url']]['state'], 'closed')
+            self.assertEqual(snapshot[closed['url']]['checked_at'], closure['checked_at'])
+            for field in ('first_seen', 'checked_at', 'detail_at'):
+                self.assertEqual(snapshot[active['url']][field], initial[field])
+                self.assertEqual(snapshot[new['url']][field], new['checked_at'])
+        self.assertEqual(snapshots[0], snapshots[1])
 
     def test_expired_and_blocked_require_explicit_recheck(self):
         with patch.object(market, "snapshot", return_value=[dict(self.job, checked_at=(self.now-timedelta(days=26)).isoformat())]):

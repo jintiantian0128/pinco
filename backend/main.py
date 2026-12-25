@@ -1082,6 +1082,7 @@ class JobResult(BaseModel):
     title: str
     company: str
     location: str
+    source_city: Optional[str] = Field(default=None, max_length=80)
     salary: Optional[str] = None
     summary: str
     url: Optional[str] = None
@@ -1737,6 +1738,7 @@ def anonymous_booking_alias(booking_id: str) -> str:
 def serialize_booking_for_expert(booking: Dict[str, Any]) -> Dict[str, Any]:
     """Limit candidate identity data returned to an expert-owned surface."""
     result = deepcopy(booking)
+    result.pop("_create_intent", None)
     result.pop("user_id", None)
     result.pop("expert_owner_user_id", None)
     result["expert_account_bound"] = bool(booking.get("expert_owner_user_id"))
@@ -5778,6 +5780,33 @@ def parse_booking_slot(slot: str) -> tuple[int, int]:
     return start, start + 30 * 60
 
 
+def _explicit_free_price(value):
+    return type(value) in (int, float) and value == 0
+
+
+def _free_booking_without_order(state, booking):
+    return (_explicit_free_price(booking.get("reference_price"))
+            and booking.get("payment_status") == "not_charged_beta"
+            and not booking.get("payment_order_id")
+            and not any(isinstance(order.get("metadata"), dict)
+                        and order["metadata"].get("booking_id") == booking.get("id")
+                        for order in state.get("orders", [])))
+
+
+def _booking_create_intent(request):
+    # Preserve otherwise ambiguous raw consent flags without duplicating JD/contact evidence.
+    return {"slot": request.slot, "share_context": request.share_context_with_expert,
+            "share_contact": request.share_contact_with_expert}
+
+
+def _booking_matches_create_intent(booking, request, consultation_type):
+    return (booking.get("_create_intent") == _booking_create_intent(request)
+            and booking.get("desc") == request.desc.strip()
+            and booking.get("consultation_type") == consultation_type
+            and booking.get("job_id") == (request.job_id or None)
+            and booking.get("contact_wechat") == request.contact_wechat.strip())
+
+
 @app.post("/api/v1/bookings")
 def create_booking(request: BookingCreateRequest):
     consultation_type = request.consultation_type.strip().lower()
@@ -5794,6 +5823,20 @@ def create_booking(request: BookingCreateRequest):
         )
         if not expert:
             raise HTTPException(status_code=404, detail="该专家尚未通过平台审核")
+        if _explicit_free_price(expert.get("reference_price")):
+            own = [item for item in state.get("expert_bookings", [])
+                   if item.get("user_id") == request.user_id and item.get("expertId") == expert["id"]
+                   and item.get("status_code") in ACTIVE_BOOKING_STATUSES
+                   and (item.get("slot") == request.slot or
+                        (isinstance(item.get("_create_intent"), dict)
+                         and item["_create_intent"].get("slot") == request.slot))]
+            if own and all(_free_booking_without_order(state, item) for item in own):
+                if len(own) == 1 and _booking_matches_create_intent(own[0], request, consultation_type):
+                    if any(item.get("id") == own[0].get("id") for item in user.get("bookings", [])):
+                        return {"booking": own[0], "bookings": user.get("bookings", []),
+                                "service_timeline": user.get("service_timeline", [])}
+                # Legacy/changed request: never rebuild context or guess original consent.
+                raise HTTPException(status_code=409, detail="你已有该时段的有效预约，请在我的预约中查看或取消后重新申请。")
         if request.slot not in expert.get("slots", []):
             raise HTTPException(status_code=409, detail="该时段已不可约，请刷新后重选")
         try:
@@ -5841,6 +5884,8 @@ def create_booking(request: BookingCreateRequest):
             "created_at": now_iso(),
             "updated_at": now_iso(),
         }
+        if _explicit_free_price(expert.get("reference_price")):
+            booking["_create_intent"] = _booking_create_intent(request)
         booking["candidate_alias"] = anonymous_booking_alias(booking["id"])
         state.setdefault("expert_bookings", []).insert(0, booking)
         user["bookings"] = [booking] + user.get("bookings", [])
@@ -6718,11 +6763,12 @@ def _task_job_match_score(job: Dict[str, Any], task: Dict[str, Any], user: Dict[
         reasons.append("职位名称与目标岗位相符")
     else:
         reasons.append("岗位名称需你进一步确认是否符合目标")
-    location = str(job.get("location") or "")
-    remote_match = city == "远程" and any(term in location.lower() for term in ("远程", "remote", "居家"))
-    if not city or city == "不限" or city.lower() in location.lower() or remote_match:
+    if market.unrestricted_city(city):
         score += 15
-        reasons.append("地点符合你的选择或当前未限定城市")
+        reasons.append("当前未限定城市")
+    elif market.candidate_location_matches(job, city):
+        score += 15
+        reasons.append("地点符合你的选择")
     else:
         reasons.append("地点与目标城市不完全一致")
     skills = list(profile.get("strengths") or [])
@@ -6771,9 +6817,7 @@ def _validate_job_candidates(jobs: List[Dict[str, Any]], city: str) -> List[Dict
             continue
         if not job.get("verified_source") or not re.match(r"^https?://", url):
             continue
-        if city == "远程" and not any(term in location.lower() for term in ("远程", "remote", "居家")):
-            continue
-        if city and city not in {"不限", "远程"} and city.lower() not in location.lower():
+        if not market.candidate_location_matches(job, city):
             continue
         valid.append(job)
     return valid
@@ -6920,7 +6964,7 @@ async def _execute_agent_task(user_id: str, task: Dict[str, Any], user: Dict[str
 
                         async def fetch(query):
                             return await search_jobs(JobSearchRequest(
-                                query=query, city=None if city in {"不限", "远程"} else city,
+                                query=query, city=market.candidate_search_city(city),
                                 limit=20, user_id=user_id,
                                 years_experience=experience.search_years(task["inputs"].get("years"))))
                         output = await run.search(fetch, _validate_job_candidates, lambda: _save_agent_task(user_id, task), market.identity)
@@ -8885,9 +8929,13 @@ def _jsearch_api_search(query: str, city: Optional[str], limit: int = 10) -> Lis
         for item in raw_data[:limit]:
             title = item.get("job_title", "未知职位")
             company = item.get("employer_name", "未知公司")
-            location = item.get("job_city", "") or city or "未知"
-            if item.get("job_country") and location != item.get("job_country"):
-                location = f"{location}, {item['job_country']}"
+            source_city = market.provider_place(item.get("job_city"))
+            if not market.location_matches(source_city, city):
+                continue
+            location = source_city or market.UNKNOWN_LOCATION
+            country = market.provider_place(item.get("job_country"))
+            if source_city and country and source_city.casefold() != country.casefold():
+                location = f"{location}, {country}"
             salary_min = item.get("job_min_salary")
             salary_max = item.get("job_max_salary")
             salary_currency = item.get("job_salary_currency", "")
@@ -8906,11 +8954,12 @@ def _jsearch_api_search(query: str, city: Optional[str], limit: int = 10) -> Lis
                 if ao.get("publisher") and ao["publisher"] != publisher:
                     source_parts.append(ao["publisher"])
             source_label = " · ".join(source_parts[:3]) if source_parts else "Google Jobs"
-            posted = item.get("job_posted_at_datetime_utc") or item.get("job_offer_expiration_datetime_utc")
+            posted = item.get("job_posted_at_datetime_utc")
             jobs.append(JobResult(
                 title=title,
                 company=company,
                 location=location,
+                source_city=source_city or None,
                 salary=salary,
                 summary=desc if desc else f"{title} at {company}",
                 url=apply_link,
@@ -8993,10 +9042,14 @@ def _jobs_from_search_results(query: str, city: Optional[str], platform_label: s
         if not is_probable_job_posting(title, snippet, company, url):
             continue
         job_title = re.sub(r"(?:招聘|急聘|诚聘|热招|招聘信息)$", "", parts[0]).strip() or parts[0]
+        location = result["_source_location"] if "_source_location" in result else market.snippet_location("", title, snippet)
+        if not market.location_matches(location, city):
+            continue
         jobs.append(JobResult(
             title=job_title[:80],
             company=company,
-            location=city or "地点见来源页",
+            location=location or market.UNKNOWN_LOCATION,
+            source_city=location or None,
             salary=None,
             summary=snippet[:140] or "请打开来源页查看完整岗位描述",
             url=url,

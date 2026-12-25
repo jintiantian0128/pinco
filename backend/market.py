@@ -218,6 +218,147 @@ def matching(rows, query, city, platforms, now):
     return [job for _, job in sorted(result, key=lambda item: -item[0])]
 
 
+UNKNOWN_LOCATION = "地点见来源页"
+_CITY_ALIASES = {english.casefold(): chinese for chinese, english in {
+    "北京":"Beijing", "上海":"Shanghai", "广州":"Guangzhou", "深圳":"Shenzhen",
+    "杭州":"Hangzhou", "成都":"Chengdu", "武汉":"Wuhan", "西安":"Xi'an",
+    "南京":"Nanjing", "苏州":"Suzhou", "长沙":"Changsha", "重庆":"Chongqing",
+    "厦门":"Xiamen", "青岛":"Qingdao", "大连":"Dalian", "天津":"Tianjin",
+    "合肥":"Hefei", "郑州":"Zhengzhou", "远程":"Remote",
+}.items()}
+_PLACE_NOISE = re.compile(r"总部|培训|面试|注册|出差|公司|企业|岗位|职责|职位|任职|要求|招聘|负责|薪资|未知|来源|地点|城市|联系|等地|优先|不限|全国")
+_LIEPIN_HEADING = re.compile(r"^[【〖](\S+)\s+(.+?)招聘[】〗]-(.+?)\1招聘信息")
+_FIELD_BOUNDARY = re.compile(r"[，,\s]+(?=(?:岗位职责|职位描述|任职要求|岗位要求|工作职责|工作内容|薪资|经验|学历|总部|培训|面试|公司信息|招聘人数)\s*[：:]?)")
+
+
+def _base_names(value):
+    return [part.strip() for part in re.split(r"[、，,；;/]", value or "") if part.strip()]
+
+
+def _city_key(value):
+    base = re.split(r"[·-]", value.strip(), maxsplit=1)[0].removesuffix("市").casefold()
+    if base in ("居家", "居家办公"):
+        return "远程"
+    return _CITY_ALIASES.get(base, base)
+
+
+def unrestricted_city(city):
+    asked = _base_names(city)
+    return not asked or any(v in ("不限", "全国") for v in asked)
+
+
+def _remote_requested(value):
+    return value.strip().casefold() in {"远程", "远程办公", "remote", "remote work", "居家", "居家办公"}
+
+
+def includes_remote(city):
+    return any(_remote_requested(value) for value in _base_names(city))
+
+
+_REMOTE_NEGATION = re.compile(
+    r"(?:非|不(?:支持|接受|提供|允许|可|能|是)?|禁止|无)\s*(?:远程|居家)|"
+    r"仅(?:限)?\s*(?:现场|线下|到岗)|\b(?:no|not)\s+(?:fully\s+)?remote\b|"
+    r"\bremote\s+(?:not allowed|unavailable)\b|\b(?:on[- ]?site|in[- ]?office)\s+only\b", re.I)
+
+
+def _affirmative_remote(base):
+    return bool(re.search(r"(?:^|[（(·\-\s])(?:(?:全|纯|可|支持|完全)?(?:远程(?:办公|工作|岗位)?|居家(?:办公)?)|"
+                          r"(?:fully\s+)?remote(?:\s+work)?)(?:$|[）)·\-\s])", base, re.I))
+
+
+def location_matches(location, city):
+    asked = _base_names(city)
+    if unrestricted_city(city):
+        return True
+    if (location or "").strip().startswith(UNKNOWN_LOCATION):
+        return False
+    bases = [value for value in _base_names(location) if value != UNKNOWN_LOCATION]
+    local = {_city_key(value) for value in asked if not _remote_requested(value)}
+    if local & {_city_key(value) for value in bases}:
+        return True
+    return includes_remote(city) and not _REMOTE_NEGATION.search(location or "") and any(
+        _affirmative_remote(value) for value in bases)
+
+
+def _source_bases(value):
+    parts = re.split(r"\s*[、，,；;/]\s*", value.strip())
+    if not parts or any(not part or _PLACE_NOISE.search(part) or UNSAFE.search(part) or not (
+            re.fullmatch(r"[\u4e00-\u9fff]{2,12}(?:[·-][\u4e00-\u9fff]{1,16})?", part)
+            or part.casefold() in _CITY_ALIASES) for part in parts):
+        return []
+    return parts
+
+
+def snippet_location(key, title, snippet):
+    fields = []
+    for text in (title, snippet):
+        for field in re.finditer(r"(?:^|[，,。；;！？])\s*(?:工作地点|工作城市|base)\s*[:：]\s*([^。；;！？\r\n]{1,80})", text, re.I):
+            value = _FIELD_BOUNDARY.split(field[1], maxsplit=1)[0]
+            bases = _source_bases(value)
+            if not bases:
+                return ""
+            fields.append(bases)
+    if key == "liepin" and (heading := _LIEPIN_HEADING.match(title)):
+        bases = _source_bases(heading[1])
+        if not bases:
+            return ""
+        fields.append(bases)
+    if not fields:
+        return ""
+    # Preserve a single explicit multi-base field; never union contradictory claims.
+    keys = {_city_key(value) for value in fields[0]}
+    if any({_city_key(value) for value in field} != keys for field in fields[1:]):
+        return ""
+    return "、".join(dict.fromkeys(fields[0]))
+
+
+def provider_place(value):
+    """Only return a usable source field; never derive geography from the query."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if (not value or len(value) > 80 or _PLACE_NOISE.search(value) or UNSAFE.search(value)
+            or value.casefold() in ("unknown", "n/a", "none", "null", "-", "不限", "全国")):
+        return ""
+    return value
+
+
+def candidate_search_city(city):
+    # Remote and city-or-remote queries need a broad upstream discovery pass;
+    # the same downstream predicate enforces the original constraint.
+    if unrestricted_city(city) or includes_remote(city):
+        return None
+    return city
+
+
+def candidate_location_matches(job, city):
+    """Shared downstream eligibility; a provider's display country is not a Base."""
+    if unrestricted_city(city):
+        return True
+    status = job.get("source_status")
+    location = str(job.get("location") or "").strip()
+    if status in {"provider_listing", "listing_signals_verified"}:
+        # Legacy discovery results without actual source city evidence need a new search.
+        location = provider_place(job.get("source_city"))
+    if not location or location.startswith(UNKNOWN_LOCATION):
+        return False
+    local_cities = {_city_key(value) for value in _base_names(city) if not _remote_requested(value)}
+    if location_matches(location, city):
+        return True
+    if status == "indexed_detail":
+        # Only verified indexed location may retain the existing city/district convention.
+        known_cities = set(_CITY_ALIASES.values())
+        for base in _base_names(location):
+            for part in re.split(r"[·-]", base):
+                part = re.split(r"[（(]", part, maxsplit=1)[0].strip()
+                if _city_key(part) in local_cities:
+                    return True
+                for target in local_cities & known_cities:
+                    if re.fullmatch(re.escape(target) + r"(?:市)?[\u4e00-\u9fff]{1,16}(?:区|县|市|镇|园区|新区|开发区)", part):
+                        return True
+    return False
+
+
 def filtered_snippets(key, entries, city, excluded):
     """Restrict supplemental keyword discovery to known direct listing paths."""
     clean = []
@@ -229,7 +370,8 @@ def filtered_snippets(key, entries, city, excluded):
         text = title + " " + snippet
         if BLOCKED.search(text) or UNSAFE.search(text) or re.search("某某?公司|猎头顾问|验证码|安全验证", text):
             continue
-        if city and city not in ("不限", "全国") and city not in text:
+        location = snippet_location(key, title, snippet)
+        if not location_matches(location, city):
             continue
         match = re.match(r"^(.+?)招聘_(.+?)招聘\s*-\s*智联招聘", title)
         if match:
@@ -243,5 +385,5 @@ def filtered_snippets(key, entries, city, excluded):
             if not match:
                 continue
             title = match[1] + "招聘 - " + match[2]
-        clean.append({"url": url, "title": title, "snippet": snippet})
+        clean.append({"url": url, "title": title, "snippet": snippet, "_source_location": location})
     return clean
