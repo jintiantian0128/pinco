@@ -7,7 +7,7 @@ import os
 import sys
 import signal
 import socket
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 import time
 from urllib.request import Request, build_opener
@@ -93,13 +93,22 @@ def publish(rows):
                 receipt = json.load(resp)
             break
         except (TimeoutError, socket.timeout, URLError) as exc:
-            if attempt or not isinstance(getattr(exc, "reason", exc), (TimeoutError, socket.timeout)):
+            unavailable = isinstance(exc, HTTPError) and exc.code == 503
+            timed_out = isinstance(getattr(exc, "reason", exc), (TimeoutError, socket.timeout))
+            if attempt or not (unavailable or timed_out):
                 raise
-            print("Market receipt timed out; retrying unchanged observations once.", file=sys.stderr)
+            if unavailable:
+                exc.close()
+            failure = "Market import returned HTTP 503" if unavailable else "Market receipt timed out"
+            print(f"{failure}; retrying unchanged observations once.", file=sys.stderr)
             time.sleep(5)
-    if receipt.get('received') != len(rows):
+    counts = ("received", "eligible", "history")
+    if (not isinstance(receipt, dict)
+            or any(type(receipt.get(key)) is not int or receipt[key] < 0 for key in counts)
+            or receipt["received"] != len(rows)
+            or receipt["eligible"] > receipt["history"]):
         raise RuntimeError("incomplete market import receipt")
-    return {key: receipt.get(key) for key in ("received", "eligible", "history")}
+    return {key: receipt[key] for key in counts}
 
 
 def timed_search(*args):

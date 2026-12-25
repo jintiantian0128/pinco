@@ -87,9 +87,13 @@ def zhaopin_detail(result, html, related):
             before.append(node)
     if not before:
         return result
-    location = "·".join(before[0].stripped_strings)
-    if not re.fullmatch(r"[\u4e00-\u9fff]{2,12}(?:[·-][\u4e00-\u9fff]{1,16})?", location):
+    # Only split explicitly separated bases inside the existing location field.
+    raw_location = "·".join(before[0].stripped_strings)
+    cities = [p.strip(" ·") for p in re.split(r"[、，,；;/]", raw_location)]
+    if not all(re.fullmatch(r"[\u4e00-\u9fff]{2,12}(?:[·-][\u4e00-\u9fff]{1,16})?", city)
+               for city in cities):
         return result
+    location = "、".join(dict.fromkeys(cities))
     for node in description.next_elements:
         if node.name in ("h2", "h3", "footer", "aside") or (node.name is None and str(node).strip() in
                 ("工作地点", "公司信息", "职位福利", "职位发布者", "相似职位", "职位亮点", "点击查看地图")):
@@ -113,6 +117,23 @@ def zhaopin_detail(result, html, related):
     if len(sections) == 2 and len(sections[0].strip()) >= 15 and len(sections[1].strip()) >= 15:
         result.update(jd_description="原页摘录：" + sections[0].strip()[:112],
                       requirements="原页摘录：" + sections[1].strip()[:96])
+    # Years in the same explicit header list as the verified base are source labels,
+    # not inferred from salary, company age or body text.
+    experience_tags = []
+    for node in before[1:]:
+        if node.parent is not before[0].parent:
+            continue
+        tag = re.sub(r"\s+", "", " ".join(node.stripped_strings))
+        band = re.fullmatch(r"(\d{1,2})[-~至–—～](\d{1,2})年", tag)
+        bound = re.fullmatch(r"(\d{1,2})年(?:及)?(?:以上|以下)", tag)
+        if ((band and 0 <= int(band[1]) <= int(band[2]) <= 50)
+                or (bound and 0 <= int(bound[1]) <= 50)):
+            experience_tags.append(tag)
+    experience_tags = list(dict.fromkeys(experience_tags))
+    if len(experience_tags) == 1:
+        label = "原页工作经验标签：" + experience_tags[0]
+        prior = result.get("requirements")
+        result["requirements"] = (prior + "；" if prior else "原页摘录：") + label
     if related is not None:
         for link in doc.find_all("a", href=True):
             if not market.AI_SIGNAL.search(link.get_text(" ", strip=True)):
@@ -137,16 +158,22 @@ def parse_detail(raw, html, related=None):
     if len(listings) != 1:
         return result
     jd = listings[0]
-    location = jd.get("jobLocation") or {}
-    if isinstance(location, list):
-        location = location[0]
-    address = location.get("address") or {}
+    locations = jd.get("jobLocation")
+    if not isinstance(locations, list):
+        locations = [locations]
+    cities = []
+    for place in locations:
+        address = place.get("address") if isinstance(place, dict) else None
+        city = address.get("addressLocality") if isinstance(address, dict) else None
+        if isinstance(city, str) and city.strip() and not market.UNSAFE.search(city.strip()):
+            cities.append(city.strip())
+    location = "、".join(dict.fromkeys(cities))
     company = (jd.get("hiringOrganization") or {}).get("name")
     text = " ".join(unescape(re.sub(r"<[^>]*>", " ", jd.get("description") or "")).split())
-    if not text or not company or not jd.get("title") or not address.get("addressLocality"):
+    if not text or not company or not jd.get("title") or not location:
         return result
     result.update(status="detail", title=jd["title"], company=company,
-                  location=address["addressLocality"], summary=text[:85])
+                  location=location, summary=text[:85])
     sections = re.split(r"(?:任职要求|岗位要求|任职资格|应聘条件)\s*[：:]?", text, maxsplit=1)
     if len(sections) == 2:
         result.update(jd_description=sections[0].strip(), requirements=sections[1].strip())

@@ -190,11 +190,12 @@ class SeekerMarketTests(unittest.TestCase):
                 ("boss", "www.zhipin.com/job_detail/aa.html", "「AI产品经理招聘」示例科技招聘 - BOSS直聘"),
                 ("maimai", "maimai.cn/n/job/geo/-ab", "AI产品经理 - 示例科技 - 脉脉"),
                 ("liepin", "www.liepin.com/job/123.shtml", "〖上海 AI产品经理招聘〗-示例科技上海招聘信息-猎聘")]:
-            raw = [{"url": "https://" + path, "title": heading, "snippet": "上海 岗位职责 产品规划"}]
+            raw = [{"url": "https://" + path, "title": heading, "snippet": "工作地点：上海；岗位职责 产品规划"}]
             self.assertFalse(market.filtered_snippets(platform, raw, "杭州", set()))
             rows = market.filtered_snippets(platform, raw, "上海", set())
             jobs = main._jobs_from_search_results("AI产品经理", "上海", market.SITES[platform][0], rows)
             self.assertEqual(jobs[0].company, "示例科技")
+            self.assertEqual(jobs[0].location, "上海")
 
     def test_shared_pool_and_alias_recall(self):
         titles = ["AI平台产品培训生", "产品经理（AI Coding）", "AI产品专家", "AI产品推广运营", "产品工程师（AI Coding）"]

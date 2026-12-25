@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import main
+import market
 from state_store import JsonFileStateStore
 
 
@@ -34,6 +35,49 @@ class AgenticWorkflowTests(unittest.TestCase):
         for candidate, city, expected in self._job_candidate_cases():
             with self.subTest(candidate=candidate):
                 self.assertEqual(bool(main._validate_job_candidates([candidate] if isinstance(candidate, dict) else [candidate], city)), expected)
+
+    def test_location_validation_and_rank_use_same_source_evidence(self):
+        base = dict(title="AI产品经理", company="甲公司", location="上海", summary="AI产品与知识库",
+                    url="https://jobs.example/1", verified_source=True)
+        cases = [
+            (dict(location="Shanghai, China", source_city="Shanghai", source_status="provider_listing"), "上海", True, False),
+            (dict(location="Shanghai, Beijing, China", source_city="Shanghai, Beijing", source_status="provider_listing"), "北京", True, False),
+            (dict(location="Beijing, 上海", source_city="Beijing", source_status="provider_listing"), "上海", False, False),
+            (dict(location="Shanghai, China", source_status="provider_listing"), "上海", False, False),
+            (dict(location="地点见来源页, 上海", source_status="provider_listing"), "上海", False, False),
+            (dict(location="地点见来源页, 上海", source_status="listing_signals_verified"), "上海", False, False),
+            (dict(location="上海·浦东新区", source_status="indexed_detail"), "上海、北京", True, False),
+            (dict(location="北京", source_status="indexed_detail"), "上海、北京", True, False),
+            (dict(location="苏州工业园区", source_status="indexed_detail"), "苏州", True, False),
+            (dict(location="北京·海淀区（线上实习）", source_status="indexed_detail"), "海淀区", True, False),
+            (dict(location="北京", source_status="indexed_detail"), "全国", True, True),
+            (dict(location=market.UNKNOWN_LOCATION, source_status="listing_signals_verified"), "不限", True, True),
+            (dict(location=market.UNKNOWN_LOCATION, source_status="provider_listing"), "", True, True),
+            (dict(location="居家办公"), "远程", True, False),
+            (dict(location="Remote"), "远程", True, False),
+            (dict(location="非远程"), "远程", False, False),
+            (dict(location="不支持居家办公"), "远程", False, False),
+            (dict(location="No remote"), "远程", False, False),
+            (dict(location="仅现场办公（非居家）"), "远程", False, False),
+            (dict(location="远程-不支持远程"), "远程", False, False),
+            (dict(location="远程、不支持远程"), "远程", False, False),
+            (dict(location="远程办公"), "远程办公", True, False),
+            (dict(location="Remote work"), "居家办公", True, False),
+            (dict(location="Remote not allowed"), "远程", False, False),
+            (dict(location="上海、不可远程"), "上海、远程", True, False),
+            (dict(location="上海", source_status="listing_signals_verified"), "上海", False, False),
+            (dict(location="上海", source_city="上海", source_status="listing_signals_verified"), "上海", True, False),
+            (dict(location="居家办公"), "上海、远程", True, False),
+            (dict(location="杭州"), "上海、远程", False, False),
+        ]
+        for fields, city, expected, unrestricted in cases:
+            with self.subTest(fields=fields, city=city):
+                job = {**base, **fields}
+                self.assertEqual(bool(main._validate_job_candidates([job], city)), expected)
+                score, reasons = main._task_job_match_score(job, {"inputs": {"role":"AI产品经理", "city":city}}, {})
+                self.assertEqual(score, 80 if expected else 65)
+                self.assertEqual("地点符合你的选择" in reasons, expected and not unrestricted)
+                self.assertEqual("当前未限定城市" in reasons, unrestricted)
 
     def test_resume_grounding_eval_cases(self):
         for bullet, evidence, expected in self._resume_grounding_cases():
@@ -173,7 +217,7 @@ class AgenticWorkflowTests(unittest.TestCase):
             }]
             store.save(state)
             messages = [main.Message(id="jd-task", role="user", content="针对这个JD改简历：负责知识库召回优化和客服效率提升")]
-            with patch.object(main, "_state_store", store), patch.object(main, "llm_chat_with_fallback", side_effect=[plan_json, draft_json]):
+            with patch.object(main, "_state_store", store), patch.object(main, "llm_chat_with_fallback", side_effect=[plan_json, draft_json, '{"keep":[0]}']):
                 planned = asyncio.run(main.chat(main.ChatRequest(user_id=user_id, messages=messages)))
                 self.assertIn("确认开始", planned.response)
                 approved = messages + [

@@ -101,6 +101,47 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(self.current()["outcome"], "met")
         self.assertIn("补充检索", reply.response)
 
+    def test_multicity_agent_task_keeps_real_source_alias_and_excludes_country_unknown(self):
+        state = self.store.load()
+        state["users"][self.uid]["career_profile"]["cities"] = ["上海", "深圳"]
+        self.store.save(state)
+        self.plan("按我的背景推荐岗位并排序，想看2个岗位")
+        self.assertEqual(self.current()["inputs"]["city"], "上海、深圳")
+        alias = sample("Shanghai, China", "https://jobs.example/alias").model_copy(update={"source_status":"provider_listing", "source_city":"Shanghai"})
+        index = sample("深圳·南山区", "https://jobs.example/index").model_copy(update={"source_status":"indexed_detail"})
+        country = sample("Beijing, 上海", "https://jobs.example/country").model_copy(update={"source_status":"provider_listing", "source_city":"Beijing"})
+        missing = sample("地点见来源页, 上海", "https://jobs.example/missing").model_copy(update={"source_status":"provider_listing"})
+        wrong = sample("杭州", "https://jobs.example/wrong").model_copy(update={"source_status":"listing_signals_verified"})
+        with patch.object(main, "search_jobs", return_value=result(alias,index,country,missing,wrong)) as search, \
+                patch.object(main, "llm_chat_with_fallback", return_value='{"action":"stop"}'):
+            reply = self.say("确认开始")
+        self.assertEqual(search.call_args.args[0].city, "上海、深圳")
+        task = self.current()
+        self.assertEqual(task["status"], "completed")
+        self.assertEqual(task["outcome"], "met")
+        self.assertEqual({j["url"] for j in reply.search_results}, {alias.url,index.url})
+        verified = task["outputs"]["verify"]["verified_jobs"]
+        self.assertEqual({j["url"] for j in verified}, {alias.url,index.url})
+        self.assertTrue(all("地点符合你的选择" in j["match_reasons"] for j in verified))
+        self.assertEqual(task["outputs"]["verify"]["rejected_count"], 3)
+
+    def test_city_or_remote_task_uses_broad_search_and_then_filters(self):
+        state = self.store.load()
+        state["users"][self.uid]["career_profile"]["cities"] = ["上海", "远程"]
+        self.store.save(state)
+        self.plan("按我的背景推荐岗位并排序，想看2个岗位")
+        self.assertEqual(self.current()["inputs"]["city"], "上海、远程")
+        local = sample("上海", "https://jobs.example/local").model_copy(update={"source_status":"indexed_detail"})
+        remote = sample("居家办公", "https://jobs.example/remote").model_copy(update={"source_status":"indexed_detail"})
+        wrong = sample("杭州", "https://jobs.example/wrong").model_copy(update={"source_status":"indexed_detail"})
+        with patch.object(main, "search_jobs", return_value=result(local,remote,wrong)) as search, \
+                patch.object(main, "llm_chat_with_fallback", return_value='{"action":"stop"}'):
+            reply = self.say("确认开始")
+        self.assertIsNone(search.call_args.args[0].city)
+        verified = self.current()["outputs"]["verify"]["verified_jobs"]
+        self.assertEqual({j["url"] for j in verified}, {local.url,remote.url})
+        self.assertEqual({j["url"] for j in reply.search_results}, {local.url,remote.url})
+
     def test_untrusted_action_not_executed_and_no_false_completion(self):
         self.plan()
         with patch.object(main, "llm_chat_with_fallback", return_value='{"action":"apply","city":"北京"}'), \
@@ -147,8 +188,9 @@ class HarnessTests(unittest.TestCase):
         self.plan("针对这个JD改简历：要求掌握知识库检索")
         def draft(text):
             return json.dumps({"resume_bullets":[{"text":text,"evidence_ids":["ev"]}]})
-        with patch.object(main, "llm_chat_with_fallback", side_effect=[draft("搭建知识库检索流程，提升90%"),draft("搭建知识库检索流程")]):
+        with patch.object(main, "llm_chat_with_fallback", side_effect=[draft("搭建知识库检索流程，提升90%"),draft("搭建知识库检索流程"),'{"keep":[0]}']) as model:
             reply = self.say("确认开始")
+        self.assertEqual(model.call_count, 3)
         self.assertEqual(self.current()["status"], "completed")
         self.assertNotIn("90%", str(reply.agent))
         self.assertIn("rewrite", str(reply.agent))
@@ -193,13 +235,129 @@ class HarnessTests(unittest.TestCase):
         draft = {"resume_bullets":[{"text":"负责搭建知识库检索流程", "evidence_ids":["ev"]},
                                    {"text":"搭建知识库检索流程", "evidence_ids":["ev"]}]}
         with patch.object(main, "llm_chat_with_fallback", side_effect=[
-                json.dumps(draft), '{"keep":[],"add":"虚构内容"}']) as llm:
+                json.dumps(draft), '{"keep":[1],"add":"虚构内容"}']) as llm:
             reply = self.say("确认开始")
         self.assertEqual(llm.call_count, 2)
+        self.assertEqual(set(json.loads(llm.call_args.args[0][0]["content"])["claims"]), {"0", "1"})
         self.assertNotIn("机密职位说明", str(llm.call_args))
         self.assertNotIn("负责搭建", str(reply))
         self.assertNotIn("虚构内容", str(reply))
         self.assertIn("搭建知识库检索", reply.response)
+
+    def test_all_surviving_resume_claims_reviewed_against_own_citations(self):
+        state = self.store.load()
+        evidence = [dict(id="ev-py", title="客服机器人", situation="后台接口项目", action="后台接口使用 Python 搭建客服机器人",
+                         result="接口可用", metrics="", skills=["Python"]),
+                    dict(id="ev-other", title="另一个项目", situation="另一项目场景", action="另一项目使用 Java 搭建客服机器人",
+                         result="另一项目验证完成", skills=["Java"]),
+                    dict(id="ev-private", title="未引用秘密项目", action="无关隐私事实")]
+        state["users"][self.uid]["evidence"] = evidence
+        self.store.save(state)
+        self.plan("针对这个JD改简历：机密职位说明，客服机器人")
+        claims = [dict(text="后台接口使用 Java 搭建客服机器人", evidence_ids=["ev-py"]),
+                  dict(text="另一项目使用 Go 搭建客服机器人", evidence_ids=["ev-other"]),
+                  dict(text="后台接口使用 Python 搭建客服机器人", evidence_ids=["ev-py"])]
+        draft = {"resume_bullets": claims}
+        self.assertEqual(main._verify_resume_draft(draft, evidence)["resume_bullets"], claims)
+        with patch.object(main, "llm_chat_with_fallback", side_effect=[json.dumps(draft), '{"keep":[2],"add":"假证据"}']) as llm:
+            reply = self.say("确认开始")
+        self.assertEqual(llm.call_count, 2)
+        review_text = llm.call_args.args[0][0]["content"]
+        review = json.loads(review_text)
+        self.assertEqual(review["claims"], {str(i):row for i,row in enumerate(claims)})
+        self.assertEqual({e["id"] for e in review["evidence"]}, {"ev-py", "ev-other"})
+        self.assertTrue(all(e["source_type"] == "confirmed_evidence" for e in review["evidence"]))
+        self.assertTrue(all("situation" in e and "skills" in e for e in review["evidence"]))
+        self.assertNotIn("机密职位说明", review_text)
+        self.assertNotIn("未引用秘密项目", review_text)
+        self.assertIn("该条 evidence_ids", llm.call_args.kwargs["system_prompt"])
+        task = self.current()
+        self.assertEqual(task["status"], "completed")
+        self.assertEqual(task["outputs"]["verify"]["resume_bullets"], [claims[2]])
+        self.assertEqual(len(task["outputs"]["verify"]["rejected_suggestions"]), 2)
+        self.assertIn(claims[2]["text"], reply.response)
+        for row in claims[:2]:
+            self.assertNotIn(row["text"], str(reply.agent))
+            self.assertNotIn(row["text"], reply.response)
+        self.assertNotIn("假证据", str(reply))
+
+    def test_reviewer_vetoes_all_claims_without_public_draft(self):
+        self.plan("针对这个JD改简历：客服知识库")
+        raw = "搭建知识库检索流程，使用 Java"
+        draft = json.dumps({"resume_bullets":[{"text":raw,"evidence_ids":["ev"]}]})
+        with patch.object(main, "llm_chat_with_fallback", side_effect=[draft, '{"keep":[]}']) as model:
+            reply = self.say("确认开始")
+        self.assertEqual(model.call_count, 2)
+        task = self.current()
+        self.assertEqual(task["status"], "no_results")
+        self.assertEqual(task["outputs"]["verify"]["resume_bullets"], [])
+        self.assertNotIn(raw, reply.response)
+        self.assertNotIn(raw, str(reply.agent))
+        self.assertIn("未通过", reply.response)
+
+    def _review_failure_no_public_draft(self, review_answer, code):
+        self.plan("针对这个JD改简历：要求掌握知识库检索")
+        raw = "搭建知识库检索流程，使用 Java"
+        draft = json.dumps({"resume_bullets":[{"text":raw,"evidence_ids":["ev"]}]})
+        with patch.object(main, "llm_chat_with_fallback", side_effect=[draft, review_answer]) as model:
+            reply = self.say("确认开始")
+        self.assertEqual(model.call_count, 2)
+        task = self.current()
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual((task["failure"]["step_id"],task["failure"]["code"]), ("verify",code))
+        self.assertNotIn("verify", task["outputs"])
+        self.assertNotIn(raw, str(reply.agent))
+        self.assertNotIn(raw, reply.response)
+
+    def test_invalid_review_schema_fails_closed(self):
+        self._review_failure_no_public_draft('{"keep":[true]}', "STEP_FAILED")
+
+    def test_review_timeout_fails_closed(self):
+        self._review_failure_no_public_draft(asyncio.TimeoutError(), "BUDGET_LIMIT")
+
+    def test_oversized_review_payload_fails_before_model_and_never_surfaces_raw_draft(self):
+        state = self.store.load()
+        state["users"][self.uid]["evidence"][0]["action"] += "，" + "甲" * 14500
+        self.store.save(state)
+        self.plan("针对这个JD改简历：要求掌握知识库检索")
+        raw = "搭建知识库检索流程"
+        draft = json.dumps({"resume_bullets":[{"text":raw,"evidence_ids":["ev"]}]})
+        with patch.object(main, "llm_chat_with_fallback", side_effect=[draft]) as model:
+            reply = self.say("确认开始")
+        self.assertEqual(model.call_count, 1)
+        task = self.current()
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual((task["failure"]["step_id"],task["failure"]["code"]), ("verify","BUDGET_LIMIT"))
+        self.assertIn("review_payload_limit", str(task["trace"]))
+        self.assertNotIn("verify", task["outputs"])
+        self.assertNotIn(raw, str(reply.agent))
+        self.assertNotIn(raw, reply.response)
+
+    def test_empty_review_makes_no_call_and_uploaded_source_stays_unconfirmed(self):
+        with patch.object(main, "llm_chat_with_fallback", return_value='{"keep":[0]}') as model:
+            run = h.Run({}, [], model, str.strip)
+            asyncio.run(run.review({"resume_bullets":[],"rejected_suggestions":[]}, []))
+            model.assert_not_called()
+            item = dict(text="后台接口使用 Python", evidence_ids=["ev-upload"])
+            verified = {"resume_bullets":[item],"rejected_suggestions":[]}
+            evidence = [dict(id="ev-upload", action=item["text"], source_type="uploaded_resume_unconfirmed")]
+            asyncio.run(run.review(verified, evidence))
+            self.assertEqual(model.call_count, 1)
+            payload = json.loads(model.call_args.args[0][0]["content"])
+            self.assertEqual(payload["evidence"][0]["source_type"], "uploaded_resume_unconfirmed")
+            self.assertIn("待用户确认", model.call_args.kwargs["system_prompt"])
+            self.assertEqual(verified["resume_bullets"], [item])
+
+    def test_illegal_review_indices_cannot_modify_verified_rows(self):
+        for keep in ([True], [1], ["0"], [0, 0]):
+            with self.subTest(keep=keep), patch.object(main, "llm_chat_with_fallback", return_value=json.dumps({"keep":keep})) as model:
+                item = dict(text="搭建知识库检索流程", evidence_ids=["ev"])
+                checked = {"resume_bullets":[item], "rejected_suggestions":[]}
+                run = h.Run({}, [], model, str.strip)
+                with self.assertRaises(ValueError):
+                    asyncio.run(run.review(checked, [dict(id="ev",action=item["text"])]))
+                self.assertEqual(checked, {"resume_bullets":[item],"rejected_suggestions":[]})
+                self.assertEqual(model.call_count, 1)
 
     def test_http_session_required_and_workspace_redaction(self):
         from fastapi.testclient import TestClient
