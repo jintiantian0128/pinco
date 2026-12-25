@@ -7,7 +7,7 @@ from typing import List, Optional, Dict, Any, Tuple, Callable
 from pypdf import PdfReader
 from io import BytesIO
 from threading import Lock
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
@@ -6823,6 +6823,53 @@ def _validate_job_candidates(jobs: List[Dict[str, Any]], city: str) -> List[Dict
     return valid
 
 
+def _revalidate_market_candidates(jobs, city):
+    """Recheck saved/fresh task candidates against the authoritative current index."""
+    valid = _validate_job_candidates(jobs, city)
+    if not valid:
+        return []
+    now = datetime.now(market.TZ)
+    indexed = {market.identity(row["url"]): row for row in current_market(now)}
+    checked = []
+    for job in valid:
+        row = indexed.get(market.identity(job["url"]))
+        if row is None:
+            status = job.get("source_status")
+            if status not in {"provider_listing", "listing_signals_verified", "source_link_only"}:
+                continue
+            observed = job.get("retrieved_at")
+            if observed is None:
+                # Older source-link-only entries never claimed a dated verification.
+                if status == "source_link_only":
+                    checked.append(job)
+                continue
+            if not isinstance(observed, str) or not re.search(r"[T ]\d{2}:\d{2}", observed):
+                continue
+            try:
+                stamp = datetime.fromisoformat(observed.replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    # The current external search producers use now_iso(), UTC without an offset.
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                usable = now - market.TTL <= stamp <= now + timedelta(minutes=5)
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                continue
+            if usable:
+                checked.append(job)
+            continue
+        # Authoritative inventory supersedes every other source kind.
+        if not market.fresh(row, now) or job.get("source_status") != "indexed_detail":
+            continue
+        try:
+            same_observation = market.stamp(job.get("retrieved_at")) == market.stamp(row["checked_at"])
+        except (ValueError, TypeError, AttributeError, KeyError):
+            same_observation = False
+        fields = ("title", "company", "location", "summary", "jd_description", "requirements", "salary_range")
+        if (same_observation and all(job.get(key) == row.get(key) for key in fields)
+                and job.get("salary") == row.get("salary_range")):
+            checked.append(job)
+    return checked
+
+
 def _agent_task_source_evidence(user: Dict[str, Any]) -> List[Dict[str, Any]]:
     confirmed = [item for item in (user.get("evidence") or []) if item.get("id")]
     if confirmed:
@@ -6967,7 +7014,7 @@ async def _execute_agent_task(user_id: str, task: Dict[str, Any], user: Dict[str
                                 query=query, city=market.candidate_search_city(city),
                                 limit=20, user_id=user_id,
                                 years_experience=experience.search_years(task["inputs"].get("years"))))
-                        output = await run.search(fetch, _validate_job_candidates, lambda: _save_agent_task(user_id, task), market.identity)
+                        output = await run.search(fetch, _revalidate_market_candidates, lambda: _save_agent_task(user_id, task), market.identity)
                     elif step_id == "rank":
                         candidates = task.get("outputs", {}).get("search", {}).get("candidates", [])
                         ranked = []
@@ -6977,7 +7024,7 @@ async def _execute_agent_task(user_id: str, task: Dict[str, Any], user: Dict[str
                         output = {"ranked": sorted(ranked, key=lambda item: item["priority_score"], reverse=True)}
                     else:
                         ranked = task.get("outputs", {}).get("rank", {}).get("ranked", [])
-                        verified = _validate_job_candidates(ranked, str(task.get("inputs", {}).get("city") or ""))
+                        verified = _revalidate_market_candidates(ranked, str(task.get("inputs", {}).get("city") or ""))
                         output = {"verified_jobs": verified, "rejected_count": task["outputs"]["search"].get("rejected", 0) + max(0, len(ranked) - len(verified)), "limitations": ["来源链接可打开不代表岗位仍在招聘，请打开原页面确认有效期。"]}
                 else:
                     if step_id == "context":

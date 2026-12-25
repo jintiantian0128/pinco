@@ -144,8 +144,14 @@ class Run:
             raise ValueError("missing query")
         progress = task.setdefault("search_checkpoint", {"tried": [], "candidates": []})
         tried = progress["tried"]
-        pool = {identity(j["url"]): j for j in progress["candidates"]}
-        rejected = progress.get("rejected", 0)
+        cached = progress["candidates"]
+        valid = validate(cached, inputs["city"]) if cached else []
+        pool = {identity(j["url"]): j for j in valid}
+        rejected = progress.get("rejected", 0) + len(cached) - len(valid)
+        if len(valid) != len(cached):
+            progress.update(candidates=list(pool.values()), rejected=rejected)
+            trace(task, "checkpoint_revalidated", "search", accepted=len(pool), rejected=len(cached)-len(valid))
+            persist()
         while len(tried) < MAX_SEARCHES and len(pool) < target:
             remaining = [q for q in options if q not in tried]
             if not remaining:
