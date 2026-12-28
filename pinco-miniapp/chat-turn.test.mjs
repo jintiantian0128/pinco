@@ -453,14 +453,14 @@ const bookingDeferred = () => { let resolve,reject; const promise=new Promise((a
 const bookingRow = (id='booking-a',status_code='intent_submitted')=>({id,status_code})
 const bookingNotice = id=>({id})
 const bookingPayload={expert_id:'synthetic-expert',expert_name:'Synthetic',topic:'职业方向',slot:'2026-12-30 10:00',desc:'合成描述',consultation_type:'chat'}
-async function bookingReadFixture(){
+async function bookingReadFixture(login=async()=>({}),timer=setTimeout){
  const {create}=await import('zustand')
  const reads=[],notices=[],creates=[],cancels=[],bootstraps=[]
  const pending=(list,data)=>{const d=bookingDeferred();list.push({...data,...d});return d.promise}
  const noop=()=>{}
  const modules={zustand:{create},'@tarojs/taro':{getStorageSync:noop,setStorageSync:noop,removeStorageSync:noop,showToast:noop},
   '@/services/pinco':{createBooking:payload=>pending(creates,{payload}),bootstrapMiniapp:payload=>pending(bootstraps,{payload})},
-  '@/utils/format':{buildConversationTitle:()=> '测试对话'}, '@/utils/session':{getBootstrapPayload:async()=>({})}, '@/utils/wechat':{getMiniappRuntimeInfo:()=>({})},
+  '@/utils/format':{buildConversationTitle:()=> '测试对话'}, '@/utils/session':{getBootstrapPayload:login}, '@/utils/wechat':{getMiniappRuntimeInfo:()=>({})},
   '@/services/analytics':{trackProductEvent:noop},'@/services/api':{setApiSessionToken:noop,setApiSessionRecoveryHandler:noop,getApiBaseUrl:()=> 'fixture',apiRequest:(path,method,data)=>{
    if(path.startsWith('/api/v1/bookings?'))return pending(reads,{path})
    if(path.startsWith('/api/v1/notifications?'))return pending(notices,{path})
@@ -468,7 +468,7 @@ async function bookingReadFixture(){
    if(path.startsWith('/api/v1/workspace/reminders?'))return Promise.resolve({reminders:[]})
    throw Error('unexpected API '+path)
   }}}
- const exports={};vm.runInNewContext(storeCode,{exports,require:id=>{assert.ok(id in modules,id);return modules[id]},console:{error(){},warn(){},info(){}},Date,setTimeout,clearTimeout,process:{env:{TARO_ENV:'weapp'}}})
+ const exports={};vm.runInNewContext(storeCode,{exports,require:id=>{assert.ok(id in modules,id);return modules[id]},console:{error(){},warn(){},info(){}},Date,setTimeout:timer,clearTimeout,process:{env:{TARO_ENV:'weapp'}}})
  const store=exports.usePincoStore;store.setState({userProfile:{user_id:'synthetic-user'},bookings:[bookingRow()],notifications:[bookingNotice('old-notice')]})
  return {store,reads,notices,creates,cancels,bootstraps, state:()=>store.getState(),refresh:()=>store.getState().refreshBookings(),create:()=>store.getState().createBookingOrder(bookingPayload),cancel:()=>store.getState().cancelBookingOrder('booking-a'),bootstrap:()=>store.getState().bootstrap()}
 }
@@ -491,4 +491,45 @@ test('actual booking store older same-user bootstrap cannot overwrite newer appo
 })
 test('actual booking store failed cancellation can recover on next successful refresh',async()=>{
  const h=await bookingReadFixture();const cancel=h.cancel();const rejected=assert.rejects(cancel,/offline/);h.cancels[0].reject(Error('offline'));await rejected;const p=h.refresh();h.reads[0].resolve({bookings:[bookingRow('booking-a','confirmed')]});h.notices[0].resolve({notifications:[]});await p;assert.equal(h.state().bookings[0].status_code,'confirmed')
+})
+
+test('concurrent cold starts share a bounded bootstrap and acquire a new code for a gateway retry',async()=>{
+  let n=0
+  const h=await bookingReadFixture(async()=>({device_id:'same',code:'c'+(++n)}),fn=>fn())
+  const p=h.bootstrap(),q=h.bootstrap()
+  await bookingFlush()
+  assert.equal(h.bootstraps.length,1)
+  for(let i=0;i<3;i++){
+    assert.equal(h.bootstraps[i].payload.code,'c'+(i+1))
+    h.bootstraps[i].reject({statusCode:503})
+    await new Promise(r=>setImmediate(r))
+  }
+  await Promise.all([p,q])
+  assert.equal(h.bootstraps.length,3)
+  assert.equal(h.state().serviceHealth.online,false)
+})
+test('bootstrap does not retry on auth errors, identity change, missing or reused login code',async()=>{
+  for (const [statusCode,fresh] of [[401,{device_id:'same',code:'b'}],[503,{device_id:'other',code:'b'}],[503,{device_id:'same'}],[503,{device_id:'same',code:'a'}]]) {
+    let n=0
+    const h=await bookingReadFixture(async()=>++n===1?{device_id:'same',code:'a'}:fresh,fn=>fn())
+    const p=h.bootstrap()
+    await bookingFlush()
+    h.bootstraps[0].reject({statusCode})
+    await p
+    assert.equal(h.bootstraps.length,1)
+    assert.equal(n,statusCode===401?1:2)
+  }
+})
+test('bootstrap recovers from a timeout on the same device without replaying chat or bookings',async()=>{
+  let n=0
+  const h=await bookingReadFixture(async()=>({device_id:'same',code:'n'+(++n)}),fn=>fn())
+  const p=h.bootstrap()
+  await bookingFlush()
+  h.bootstraps[0].reject({errMsg:'request:fail timeout'})
+  await new Promise(r=>setImmediate(r))
+  assert.equal(h.bootstraps[1].payload.code,'n2')
+  h.bootstraps[1].resolve({user:{user_id:'synthetic-user'},messages:[],bookings:[],notifications:[],service_timeline:[],service_health:{online:true},workspace:{jobs:[]}})
+  await p
+  assert.equal(h.state().serviceHealth.online,true)
+  assert.equal(h.creates.length,0)
 })

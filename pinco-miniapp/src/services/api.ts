@@ -225,7 +225,8 @@ const apiRequestInternal = async <T>(
       // Keep ordinary API calls bounded, but allow durable chat-task requests
       // enough time to survive a cold start; the caller retries them with the
       // same idempotency key if the transport still fails.
-      const callContainerTimeoutMs = path.startsWith('/api/v1/chat/tasks') ? 45000 : 6000
+      const callContainerTimeoutMs = path === '/api/v1/miniapp/bootstrap' ? 20000
+        : path.startsWith('/api/v1/chat/tasks') ? 45000 : 6000
       let callContainerTimeout: ReturnType<typeof setTimeout> | undefined
       const res = await Promise.race([
         wx.cloud.callContainer({
@@ -269,6 +270,9 @@ const apiRequestInternal = async <T>(
       // 只有 callContainer 链路本身异常时才切换到 Taro.request。
       if (callErr instanceof ApiResponseError) throw callErr
       if (requireCallContainer) throw callErr
+      // The first transport might have consumed the single-use login code.
+      // The store obtains a fresh code before making any further attempt.
+      if (path === '/api/v1/miniapp/bootstrap' && data?.code) throw callErr
       console.warn('[API] callContainer exception, will try Taro.request', path, callErr?.errMsg || callErr?.message || callErr)
     }
   }
