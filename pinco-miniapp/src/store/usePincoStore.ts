@@ -561,6 +561,23 @@ const welcomeMessage: MessageItem = {
 
 let bootstrapPromise: Promise<void> | null = null
 
+// Booking and notification reads advance independently. A completed mutation
+// is authoritative over any list request started before or during that action.
+const newBookingSync = (userId: string) => ({ userId, issued: 0, applied: 0, noticeIssued: 0, noticeApplied: 0, mutations: 0 })
+let bookingSync = newBookingSync('')
+const bookingSyncFor = (userId: string) => {
+  if (bookingSync.userId !== userId) bookingSync = newBookingSync(userId)
+  return bookingSync
+}
+const beginBookingMutation = (sync: typeof bookingSync) => {
+  sync.mutations += 1
+  sync.applied = ++sync.issued
+}
+const endBookingMutation = (sync: typeof bookingSync) => {
+  sync.mutations -= 1
+  sync.applied = ++sync.issued
+}
+
 export const usePincoStore = create<PincoState>((set, get) => ({
   userProfile: null,
   wechatReady: false,
@@ -819,6 +836,9 @@ export const usePincoStore = create<PincoState>((set, get) => ({
     if (bootstrapPromise) return bootstrapPromise
     bootstrapPromise = (async () => {
     const launchedConversationId = get().conversationId
+    const initialBookingSync = bookingSyncFor(get().userProfile?.user_id || '')
+    const initialBookingRequest = ++initialBookingSync.issued
+    const initialNoticeRequest = ++initialBookingSync.noticeIssued
     let runtimeInfo = defaultRuntimeInfo
     try {
       const payload = await getBootstrapPayload()
@@ -837,6 +857,14 @@ export const usePincoStore = create<PincoState>((set, get) => ({
         }
       } catch {}
 
+      const differentBookingUser = (get().userProfile?.user_id || '') !== data.user.user_id
+      const sync = bookingSyncFor(data.user.user_id)
+      const bookingRequest = differentBookingUser ? ++sync.issued : initialBookingRequest
+      const noticeRequest = differentBookingUser ? ++sync.noticeIssued : initialNoticeRequest
+      const useBookings = differentBookingUser || (sync === initialBookingSync && !sync.mutations && bookingRequest >= sync.applied)
+      const useNotices = differentBookingUser || (sync === initialBookingSync && noticeRequest >= sync.noticeApplied)
+      if (useBookings) sync.applied = bookingRequest
+      if (useNotices) sync.noticeApplied = noticeRequest
       set({
         userProfile: data.user,
         wechatReady: data.wechat_ready,
@@ -845,9 +873,8 @@ export const usePincoStore = create<PincoState>((set, get) => ({
         ...(get().conversationId === launchedConversationId && get().messages.every((item) => item.id === 'welcome')
           ? { messages: localMessages.length ? localMessages : mergeMessages([], data.messages?.length > 0 ? data.messages : [welcomeMessage]) }
           : {}),
-        bookings: data.bookings,
-        notifications: data.notifications || [],
-        serviceTimeline: data.service_timeline,
+        ...(useBookings ? { bookings: data.bookings, serviceTimeline: data.service_timeline } : {}),
+        ...(useNotices ? { notifications: data.notifications || [] } : {}),
         serviceHealth: data.service_health,
         membership: data.membership || null,
         supportDueFollowUps: data.support_due || [],
@@ -1535,40 +1562,66 @@ export const usePincoStore = create<PincoState>((set, get) => ({
     if (!userProfile) {
       throw new Error('身份初始化失败，请检查网络后重试')
     }
-    const result = await createBooking({
-      user_id: userProfile.user_id,
-      expert_id,
-      expert_name,
-      topic,
-      slot,
-      desc,
-      consultation_type,
-      contact_wechat,
-      share_contact_with_expert,
-      job_id,
-      share_context_with_expert,
-    })
-    set({ bookings: result.bookings, serviceTimeline: result.service_timeline })
+    const sync = bookingSyncFor(userProfile.user_id)
+    beginBookingMutation(sync)
+    try {
+      const result = await createBooking({
+        user_id: userProfile.user_id,
+        expert_id,
+        expert_name,
+        topic,
+        slot,
+        desc,
+        consultation_type,
+        contact_wechat,
+        share_contact_with_expert,
+        job_id,
+        share_context_with_expert,
+      })
+      if (bookingSync === sync && get().userProfile?.user_id === userProfile.user_id) {
+        set({ bookings: result.bookings, serviceTimeline: result.service_timeline })
+      }
+    } finally { endBookingMutation(sync) }
   },
 
   cancelBookingOrder: async (bookingId) => {
     const userId = get().userProfile?.user_id
     if (!userId) return
-    const result = await apiRequest<any>(`/api/v1/bookings/${bookingId}/cancel`, 'POST', {
-      user_id: userId,
-      reason: '用户主动取消',
-    })
-    set({ bookings: get().bookings.map((item) => item.id === bookingId ? result.booking : item) })
+    const sync = bookingSyncFor(userId)
+    beginBookingMutation(sync)
+    try {
+      const result = await apiRequest<any>(`/api/v1/bookings/${bookingId}/cancel`, 'POST', {
+        user_id: userId,
+        reason: '用户主动取消',
+      })
+      if (bookingSync === sync && get().userProfile?.user_id === userId) {
+        set({ bookings: get().bookings.map((item) => item.id === bookingId ? result.booking : item) })
+      }
+    } finally { endBookingMutation(sync) }
   },
 
   refreshBookings: async () => {
     const userId = get().userProfile?.user_id
     if (!userId) return
-    const [result, noticeResult] = await Promise.all([
-      apiRequest<{ bookings: BookingItem[] }>(`/api/v1/bookings?user_id=${encodeURIComponent(userId)}`),
-      apiRequest<{ notifications: PincoNotification[] }>(`/api/v1/notifications?user_id=${encodeURIComponent(userId)}`),
-    ])
-    set({ bookings: result.bookings || [], notifications: noticeResult.notifications || [] })
+    const sync = bookingSyncFor(userId)
+    const request = ++sync.issued
+    const noticeRequest = ++sync.noticeIssued
+    const isCurrent = () => bookingSync === sync && get().userProfile?.user_id === userId
+    const bookingRead = apiRequest<{ bookings: BookingItem[] }>(`/api/v1/bookings?user_id=${encodeURIComponent(userId)}`).then((result) => {
+      if (!Array.isArray(result.bookings)) throw new Error('预约列表返回格式无效')
+      if (isCurrent() && !sync.mutations && request >= sync.applied) {
+        sync.applied = request
+        set({ bookings: result.bookings })
+      }
+    })
+    const noticeRead = apiRequest<{ notifications: PincoNotification[] }>(`/api/v1/notifications?user_id=${encodeURIComponent(userId)}`).then((result) => {
+      if (!Array.isArray(result.notifications)) throw new Error('预约通知返回格式无效')
+      if (isCurrent() && noticeRequest >= sync.noticeApplied) {
+        sync.noticeApplied = noticeRequest
+        set({ notifications: result.notifications })
+      }
+    }).catch((error) => { if (isCurrent()) console.warn('[Store] refresh booking notifications failed', error) })
+    await Promise.all([bookingRead, noticeRead])
   },
 
   checkInEmotion: async (intensity, eventType = 'daily', note) => {
