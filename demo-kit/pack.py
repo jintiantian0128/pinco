@@ -18,6 +18,8 @@ for i in range(2):
     s+='</div>'
     for n,x in enumerate(a,1):
         s+=f'<section id="s{i}-{n}"><h2><span>{n:02} /</span>{fmt(x["stage"])}</h2>'
+        if x['stage']=='匹配判断':
+            s+='<div class="tag">阅读提示　未提到的经历仍待确认。整理问题不能直接当作已完成分类或归因。</div>'
         if x['stage']=='入职第一周':
             s+='<div class="tag">接下来模拟入职另一家虚构的智能客服公司。情节与上面的招聘企业无关，也不代表获得了录用。</div>'
         if 'job' in x:
@@ -30,7 +32,7 @@ for i in range(2):
             s+=f'<div class="ask"><span class="who">求职者</span>{fmt(x["prompt"])}</div><div class="reply"><span class="who">Pinco</span>{fmt(x["answer"])}</div>'
         s+='</section>'
     s+='<div class="next"><a href="#top">回到顶部 ↑</a><label for="t'+str(1-i)+'">'+['看两年经验转型 →','看零经验求职 →'][i]+'</label></div></article>'
-s+='''<footer>以上为 Pinco 线上服务的实际输入和回答，使用虚构人物，按对话顺序重新排版。入职与倾诉两轮采用同一人物、同样提问在修复后的复测记录，前面保留首次完整实测中的求职问答。岗位从筛选结果中手动选取，演示账户已清理，未向企业投递。AI 的判断仅供参考，练习方案需与真实工作成果分开。使用工单做练习时请使用模拟样本或获得授权并脱敏的数据。</footer></main>
+s+='''<footer>以上为 Pinco 线上服务的实际输入和回答，使用虚构人物，按对话顺序重新排版。岗位从筛选结果中手动选取，演示账户已清理，未向企业投递。AI 的判断仅供参考，练习方案需与真实工作成果分开。使用工单做练习时请使用模拟样本或获得授权并脱敏的数据。</footer></main>
 <script>for(const el of document.querySelectorAll('input'))el.addEventListener('change',()=>{window.scrollTo(0,0)})</script></body></html>'''
 assert not any(x in s for x in ('device_id','session_token','哪一轮面试','PINCO_REPLAY'))
 (out/'Pinco-完整对话演示.html').write_text(s)
@@ -42,7 +44,7 @@ captions=["""零实习，简历上只有一个没上线的课程项目，能投 
 
 我接着在重庆筛了 0 年经验的 AI 产品岗，保存了一份经验不限的 AI 产品助理职位。它希望候选人能整理需求、懂原型，会 SQL 更好。这三项，课程项目都能说得清。可一问怎么评估回答好不好，短板也出来了。
 
-如果你也做过类似项目，可以抽 10 条高频问题，写下每条该由规则回答、让模型回答，还是交给人工。请两个人试一遍，看看他们在哪儿答错、在哪儿放弃。做完再把观察写进简历。
+如果你也做过类似项目，可以挑一类高频问题，写下用规则答和用模型答，分别要通过哪些测试。请两个人试一遍，看看他们在哪一步卡住。做完再把观察写进简历。
 
 你卡在哪一步，选方向、找岗位，还是面试被追问？可以在微信小程序里搜「Pinco AI职场学姐」，拿一个自己的项目试试。别贴身份证、电话或内部材料。
 
