@@ -6,7 +6,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from concurrent.futures import ThreadPoolExecutor
 
-EXPECTED = "acaf820a4c8b5fd3d7b7946f646a9de779da1038"
+EXPECTED = "ea68abd1fde400a87876e75536ab4708ea4af4e6"
 HOST = "https://flask-jk7n-277209-9-1430442234.sh.run.tcloudbase.com"
 def call(path, data=None, token=None, method=None):
     headers = {"Content-Type": "application/json"}
@@ -39,6 +39,8 @@ def journey(i):
         assert answer
         if stage in ['入职第一周','情绪支持']:
             assert '哪一轮面试' not in answer and '为了给你更贴合的建议' not in answer, 'irrelevant clarification'
+        if stage=='简历辅导':
+            assert not any(word in answer for word in ('独立绘制','并归类','归了类','负责上线','并分类','分类整理','主导开发')), 'added unsupported resume action'
         history.append(dict(role='assistant',content=answer))
         emit(i,stage=stage,prompt=prompt,answer=answer)
     try:
