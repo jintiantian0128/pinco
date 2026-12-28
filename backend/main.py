@@ -18,6 +18,7 @@ import experience
 from career_taxonomy import role_interview_focus, translate_job_query
 import seeker
 import market
+import job_search_diagnostics as search_diag
 import market_admin
 import market_auth
 import career_loop
@@ -1535,6 +1536,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[search_diag.TRACE_HEADER],
 )
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2280,6 +2282,11 @@ async def require_user_session(request: Request, call_next):
             content={"detail": {"code": "SESSION_REQUIRED", "message": "用户会话已过期，请重新进入小程序"}},
         )
     return await call_next(request)
+
+@app.middleware("http")
+async def job_search_diagnostics(request: Request, call_next):
+    return await search_diag.middleware(request, call_next)
+
 
 def build_service_health_summary(check_model: bool = True) -> Dict[str, Any]:
     if check_model:
@@ -9644,6 +9651,7 @@ async def search_jobs(request: JobSearchRequest):
         raise HTTPException(status_code=400, detail="请至少输入 2 个字的岗位关键词")
     platforms = _parse_platforms(request.platforms) or list(PLATFORM_SITE_MAP)
     now = datetime.now(market.TZ)
+    search_diag.stage("market_index")
     rows = current_market(now)
     excluded = {row["url"] for row in rows if not market.fresh(row, now)}
     excluded_ids = {market.identity(link) for link in excluded}
@@ -9652,12 +9660,14 @@ async def search_jobs(request: JobSearchRequest):
     limit = min(max(request.limit, 1), 20)
     jobs: List[JobResult] = []
     provider_status: List[Dict[str, Any]] = []
+    search_diag.stage("profile")
     viewer = get_agent_user_context(request.user_id) if request.user_id else {}
     years = experience.profile_years(viewer)
     if request.years_experience is not None or request.ignore_profile_years:
         years = request.years_experience
         viewer = {**viewer, "career_profile": {**(viewer.get("career_profile") or {}),
                                                "years_confirmed": years is not None, "years_experience": years}}
+    search_diag.stage("local_filter")
     indexed = market.matching(rows, query, request.city, platforms, now)
     before_years = len(indexed)
     if years is not None:
@@ -9669,7 +9679,8 @@ async def search_jobs(request: JobSearchRequest):
     async def discover_jsearch():
         try:
             found = await asyncio.wait_for(asyncio.to_thread(_jsearch_api_search, query, request.city, limit), timeout=4)
-        except (asyncio.TimeoutError, RuntimeError, OSError):
+        except (asyncio.TimeoutError, RuntimeError, OSError) as error:
+            search_diag.source_error(error)
             return [], {"provider": "jsearch", "count": 0, "ok": False}
         for job in found:
             job.verified_source = bool(
@@ -9699,15 +9710,20 @@ async def search_jobs(request: JobSearchRequest):
             converted = _jobs_from_search_results(query, request.city, PLATFORM_SITE_MAP[platform_key]["label"], raw)
             return converted, {"provider": platform_key, "count": len(converted), "ok": True}
         except Exception as error:
+            search_diag.source_error(error)
             return [], {"provider": platform_key, "count": 0, "ok": False, "error": type(error).__name__}
 
+    search_diag.stage("public_sources")
     if not indexed or request.refresh:
         searches = [discover(key) for key in dict.fromkeys(platforms)]
         if JSEARCH_API_KEY and not request.platforms:
             searches.insert(0, discover_jsearch())
+        search_diag.sources_started(len(searches))
         for candidates, status in await asyncio.gather(*searches):
             jobs.extend(candidates)
             provider_status.append(status)
+    search_diag.sources_finished(provider_status)
+    search_diag.stage("local_filter")
     if request.refresh and indexed:
         jobs = jobs[len(indexed):] + jobs[:len(indexed)]
     deduplicated: List[JobResult] = []
@@ -9749,6 +9765,8 @@ async def search_jobs(request: JobSearchRequest):
         search_status = "no_qualified_candidates"
         search_message = "当前没有拿到足够可信的岗位候选，请调整关键词或稍后重试"
 
+    search_diag.source_status(search_status)
+    search_diag.stage("return")
     return JobSearchResponse(
         query=query,
         total=len(deduplicated),
