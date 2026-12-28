@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, Request, Header
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -7,7 +7,7 @@ from typing import List, Optional, Dict, Any, Tuple, Callable
 from pypdf import PdfReader
 from io import BytesIO
 from threading import Lock
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from dotenv import load_dotenv
 from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
@@ -28,7 +28,8 @@ from expert_knowledge import (
     build_expert_knowledge_context,
 )
 from community_seed import default_community_posts
-from articles import register_article_routes, ensure_article_seed
+from articles import register_article_routes, ensure_article_seed, article_transaction
+import ops_metrics
 from decimal import Decimal, ROUND_HALF_UP
 from copy import deepcopy
 import hashlib
@@ -3788,6 +3789,51 @@ def submit_pilot_feedback(request: PilotFeedbackRequest):
         save_beta_state(state)
     return {"accepted": True, "feedback": deepcopy(feedback)}
 
+@app.get("/api/v1/admin/users/overview")
+def admin_users_overview(
+    page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    stage: str = "", status: str = "", date_from: Optional[date] = None, date_to: Optional[date] = None,
+    x_pinco_admin_token: Optional[str] = Header(default=None),
+):
+    require_admin_token(x_pinco_admin_token)
+    if (stage and stage not in ops_metrics.STAGES) or (status and status not in (*ops_metrics.TASK_STATUS, "unknown")) or (date_from and date_to and date_from > date_to):
+        raise HTTPException(422, "筛选条件无效")
+    try:
+        state = load_beta_state()
+        return ops_metrics.build(state, datetime.now(timezone.utc), page, page_size, stage, status,
+                                 date_from.isoformat() if date_from else None, date_to.isoformat() if date_to else None)
+    except Exception as error:
+        raise HTTPException(503, "用户运营数据暂不可用，请稍后重试") from error
+
+
+@app.get("/api/v1/admin/operations")
+def admin_operations(x_pinco_admin_token: Optional[str] = Header(default=None)):
+    """Independent summary; never fetch operator detail or private user content in the UI."""
+    require_admin_token(x_pinco_admin_token)
+    summary = {"generated_at": now_iso(), "users": None, "business": None, "market": None, "articles": None,
+               "release_sha": PINCO_RELEASE_SHA}
+    try:
+        state = load_beta_state()
+        summary["users"] = ops_metrics.build(state, datetime.now(timezone.utc), include_rows=False)
+        summary["business"] = ops_metrics.business(state)
+    except Exception:
+        pass
+    try:
+        current = datetime.now(market.TZ)
+        raw_counts = with_market(current, lambda h: market_admin.listing(h, current, "", "", 1)["counts"])
+        summary["market"] = {key: raw_counts.get(key, 0) for key in ("active", "expired", "blocked", "unverified", "closed", "hidden", "deleted")}
+    except Exception:
+        pass
+    try:
+        summary["articles"] = article_transaction(get_state_store(), False, lambda catalog:
+            {"published": sum(row.get("status") == "published" for row in catalog.values()),
+             "draft": sum(row.get("status") == "draft" for row in catalog.values()),
+             "hidden": sum(row.get("status") == "hidden" for row in catalog.values())} if catalog else None)
+    except Exception:
+        pass
+    return summary
+
+
 @app.get("/api/v1/admin/metrics/pmf")
 def get_pmf_metrics(x_pinco_admin_token: Optional[str] = Header(default=None)):
     require_admin_token(x_pinco_admin_token)
@@ -4014,7 +4060,7 @@ def list_admin_events(
         "total_events": len(events),
         "event_counts": dict(sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))),
         "events": recent,
-        "privacy_note": "仅展示事件名、时间和不可逆匿名标识；不展示聊天、简历、JD、录音等内容或事件属性。",
+        "privacy_note": "仅展示事件名、时间和假名化引用（非匿名自然人）；不展示聊天、简历、JD、录音等内容或事件属性。",
     }
 
 
