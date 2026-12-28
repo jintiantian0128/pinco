@@ -789,6 +789,15 @@ class ConversationAgentTests(unittest.TestCase):
             self.assertEqual(main._strip_question_sentences(text), intro + "\n\n保留这句。")
         self.assertEqual(main._strip_question_sentences("先看项目。准备好了吗？\n**A** 项目\n**B** 职责"), "先看项目。")
 
+    def test_preserve_coaching_script_only_with_explicit_context(self):
+        for line in ('给负责人对齐的一句话：\n"本周先确认口径，再报基线，您看可以吗？"',
+                     '面试官追问：“为什么不直接换模型？”先查召回。',
+                     '问主管：「周五交首份诊断，可以吗？」'):
+            self.assertEqual(main._strip_question_sentences(line + "你方便说说吗？"), line)
+        self.assertEqual(main._strip_question_sentences('“你准备好了吗？”'), '')
+        self.assertNotIn('多大', main._strip_question_sentences('问主管：“你多大？”'))
+        self.assertEqual(main._strip_question_sentences('给上级：“先做抽样？”\n你有哪些经历？'), '给上级：“先做抽样？”')
+
     def test_question_filter_keeps_reference_links_and_real_comparisons(self):
         text = "A. 研发\nB. 产品\n来源：https://example.org/job?id=42&city=sh"
         self.assertEqual(main._strip_question_sentences(text), text)

@@ -58,7 +58,7 @@ function mount(navigate) {
     seedConversation:(...args)=>calls.push(args),openConversation:noop}
   const usePincoStore = Object.assign(fn=>fn(state),{getState:()=>state})
   const app = compile('pages/conversation/index.tsx', {
-    react:{default:React, useRef:current=>({current}),useMemo:fn=>fn(),useEffect:noop,
+    react:{default:React, useRef:current=>{const n=i++; return hooks[n]??={current}},useMemo:fn=>fn(),useEffect:noop,
       useState(value){const n=i++; if (!(n in hooks)) hooks[n]=typeof value==='function'?value():value
         return [hooks[n], next=>{hooks[n]=typeof next==='function'?next(hooks[n]):next}]}},
     classnames:{default:classnames},'./index.module.scss':{default:{}},
@@ -67,6 +67,7 @@ function mount(navigate) {
       calls.push(opt.itemList);return {tapIndex:2}}, navigateTo:obj=>{calls.push(obj.url); return navigate?.()},
       showToast:({title}) => calls.push(title),showShareMenu:async()=>{},setClipboardData:({data}) => calls.push(data)},
       useShareAppMessage:noop,useLoad:noop,useDidHide:noop,useDidShow:fn=>shows.push(fn),useUnload:noop},
+    '@/services/api':{apiRequest:async()=>({notices:[{id:'demo',kind:'job',title:'产品助理',note:'重庆'}]})},
     '@/store/usePincoStore':{usePincoStore},'@/services/analytics':{trackProductEvent:noop},
     '@/hooks/usePageAnalytics':{usePageAnalytics:noop},'@/utils/chat-reply':formatting,'@/utils/career-entry':actions,'@/utils/job-search':search,
   }).default
@@ -169,4 +170,23 @@ test('progress navigation waits for return, unlocks on failure and allows retry'
   show()
   open()
   assert.equal(calls.length,4)
+})
+
+test('notice link remains mounted during the WeChat transition and closes on return', async () => {
+  const {render,state,calls,show} = mount()
+  state.userProfile = {user_id:'synthetic'}
+  state.messages = [reply]
+  render()
+  show()
+  await Promise.resolve()
+  render().click('我的求职进展')
+  const link = '查看全部进展和职业档案 →'
+  const panel = render()
+  panel.click(link)
+  panel.click(link)
+  await Promise.resolve()
+  assert.deepEqual(calls, ['/pages/career/index'])
+  assert.ok(render().labels.includes(link))
+  show()
+  assert.ok(!render().labels.includes(link))
 })

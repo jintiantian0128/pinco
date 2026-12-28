@@ -52,6 +52,9 @@ jobs:
         working-directory: pinco-miniapp
         run: npm run test:chat && node --test career-entry.test.mjs article-catalog.test.mjs && node critical-flows.test.mjs
 
+      - name: Verify unified admin workbench behavior
+        run: node --test backend/test_admin_ops.mjs
+
       - name: Build the WeChat mini-app
         working-directory: pinco-miniapp
         run: npm run build:weapp
