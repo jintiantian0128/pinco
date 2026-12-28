@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Text, Textarea, View, Switch, Picker } from '@tarojs/components'
 import Taro, { useDidShow, usePullDownRefresh, useShareAppMessage } from '@tarojs/taro'
 import classnames from 'classnames'
@@ -33,6 +33,22 @@ type PilotFeedback = {
   biggest_blocker: string
   updated_at?: string
 }
+
+type PilotDraft = {
+  professionalValueScore: number
+  emotionalValueScore: number
+  pilotReturnIntent: 'yes' | 'unsure' | 'no' | ''
+  pilotMostHelpful: string
+  pilotBiggestBlocker: string
+}
+const newPilotScope = (userId: string) => ({
+  userId,
+  draft: { professionalValueScore: 0, emotionalValueScore: 0, pilotReturnIntent: '', pilotMostHelpful: '', pilotBiggestBlocker: '' } as PilotDraft,
+  revision: 0,
+  saved: false,
+  activeSubmit: null as object | null,
+  mounted: true,
+})
 
 const MinePage: React.FC = () => {
   usePageAnalytics('mine')
@@ -79,13 +95,26 @@ const MinePage: React.FC = () => {
   const [reminderDate, setReminderDate] = useState(() => localDateString(new Date(Date.now() + 86400000)))
   const [reminderTime, setReminderTime] = useState('10:00')
   const [contribution, setContribution] = useState<ContributionStatus | null>(null)
-  const [professionalValueScore, setProfessionalValueScore] = useState(0)
-  const [emotionalValueScore, setEmotionalValueScore] = useState(0)
-  const [pilotReturnIntent, setPilotReturnIntent] = useState<'yes' | 'unsure' | 'no' | ''>('')
-  const [pilotMostHelpful, setPilotMostHelpful] = useState('')
-  const [pilotBiggestBlocker, setPilotBiggestBlocker] = useState('')
-  const [pilotFeedbackSaved, setPilotFeedbackSaved] = useState(false)
-  const [pilotFeedbackSaving, setPilotFeedbackSaving] = useState(false)
+  const pilotUserId = userProfile?.user_id || ''
+  const pilotScopeRef = useRef(newPilotScope(pilotUserId))
+  const [, refreshPilotView] = useState(0)
+  if (pilotScopeRef.current.userId !== pilotUserId) {
+    // Reset before rendering any previous account's answers.
+    pilotScopeRef.current = newPilotScope(pilotUserId)
+  }
+  const pilotScope = pilotScopeRef.current
+  const { professionalValueScore, emotionalValueScore, pilotReturnIntent, pilotMostHelpful, pilotBiggestBlocker } = pilotScope.draft
+  const pilotFeedbackSaved = pilotScope.saved
+  const pilotFeedbackSaving = pilotScope.activeSubmit !== null
+  const pilotScopeCurrent = (scope: ReturnType<typeof newPilotScope>) =>
+    scope.mounted && pilotScopeRef.current === scope && (usePincoStore.getState().userProfile?.user_id || '') === scope.userId
+  const updatePilotDraft = (patch: Partial<PilotDraft>) => {
+    if (!pilotScopeCurrent(pilotScope)) return
+    pilotScope.draft = { ...pilotScope.draft, ...patch }
+    pilotScope.revision++
+    pilotScope.saved = false
+    refreshPilotView(value => value + 1)
+  }
 
   const ensureMineUserId = async () => {
     let userId = usePincoStore.getState().userProfile?.user_id
@@ -176,44 +205,75 @@ const MinePage: React.FC = () => {
         setSupportMemory(Boolean(preferences.memory_consent))
       })
       .catch((error) => console.warn('[Mine] load support preferences failed', error))
-    apiRequest<{ feedback: PilotFeedback | null }>(`/api/v1/pilot/feedback?user_id=${encodeURIComponent(userProfile.user_id)}`)
-      .then(({ feedback }) => {
-        if (!feedback) return
-        setProfessionalValueScore(feedback.professional_value_score)
-        setEmotionalValueScore(feedback.emotional_value_score)
-        setPilotReturnIntent(feedback.return_intent)
-        setPilotMostHelpful(feedback.most_helpful || '')
-        setPilotBiggestBlocker(feedback.biggest_blocker || '')
-        setPilotFeedbackSaved(true)
-      })
-      .catch((error) => console.warn('[Mine] load pilot feedback failed', error))
   }, [userProfile?.user_id])
 
+  useEffect(() => {
+    const scope = pilotScopeRef.current
+    scope.mounted = true
+    let active = true
+    if (scope.userId) {
+      apiRequest<{ feedback: PilotFeedback | null }>(`/api/v1/pilot/feedback?user_id=${encodeURIComponent(scope.userId)}`, 'GET', undefined, { identityBoundUserId: scope.userId })
+        .then(({ feedback }) => {
+          if (!active || !pilotScopeCurrent(scope) || scope.revision !== 0 || scope.activeSubmit || !feedback) return
+          scope.draft = {
+            professionalValueScore: feedback.professional_value_score,
+            emotionalValueScore: feedback.emotional_value_score,
+            pilotReturnIntent: feedback.return_intent,
+            pilotMostHelpful: feedback.most_helpful || '',
+            pilotBiggestBlocker: feedback.biggest_blocker || '',
+          }
+          scope.saved = true
+          refreshPilotView(value => value + 1)
+        })
+        .catch((error) => { if (active && pilotScopeCurrent(scope)) console.warn('[Mine] load pilot feedback failed', error) })
+    }
+    return () => { active = false; scope.mounted = false }
+  }, [pilotUserId])
+
   const submitPilotFeedback = async () => {
-    if (pilotFeedbackSaving) return
-    if (!professionalValueScore || !emotionalValueScore || !pilotReturnIntent) {
+    const scope = pilotScope
+    if (!pilotScopeCurrent(scope) || scope.activeSubmit) return
+    const draft = scope.draft
+    if (!draft.professionalValueScore || !draft.emotionalValueScore || !draft.pilotReturnIntent) {
       Taro.showToast({ title: '请完成三项选择', icon: 'none' })
       return
     }
-    const userId = await ensureMineUserId()
-    if (!userId) return
-    setPilotFeedbackSaving(true)
+    const submission = {}
+    const revision = scope.revision
+    scope.activeSubmit = submission
+    refreshPilotView(value => value + 1)
+    const isCurrent = () => pilotScopeCurrent(scope) && scope.activeSubmit === submission
     try {
+      if (!scope.userId) {
+        const restored = await ensureMineUserId()
+        if (restored && pilotScopeRef.current === scope) Taro.showToast({ title: '身份已恢复，请重新填写反馈', icon: 'none' })
+        return // Never submit an anonymous draft under a newly established identity.
+      }
+      if (!isCurrent()) return
       await apiRequest('/api/v1/pilot/feedback', 'POST', {
-        user_id: userId,
-        professional_value_score: professionalValueScore,
-        emotional_value_score: emotionalValueScore,
-        return_intent: pilotReturnIntent,
-        most_helpful: pilotMostHelpful.trim(),
-        biggest_blocker: pilotBiggestBlocker.trim(),
-      })
-      setPilotFeedbackSaved(true)
-      Taro.showToast({ title: '已收到，感谢共创', icon: 'success' })
+        user_id: scope.userId,
+        professional_value_score: draft.professionalValueScore,
+        emotional_value_score: draft.emotionalValueScore,
+        return_intent: draft.pilotReturnIntent,
+        most_helpful: draft.pilotMostHelpful.trim(),
+        biggest_blocker: draft.pilotBiggestBlocker.trim(),
+      }, { identityBoundUserId: scope.userId })
+      if (!isCurrent()) return
+      if (scope.revision === revision) {
+        scope.saved = true
+        Taro.showToast({ title: '已收到，感谢共创', icon: 'success' })
+      } else {
+        Taro.showToast({ title: '上一版已收到，当前修改尚未提交', icon: 'none' })
+      }
     } catch (error) {
+      if (!isCurrent()) return
       console.error('[Mine] submit pilot feedback failed', error)
       Taro.showToast({ title: '提交失败，内容仍保留', icon: 'none' })
     } finally {
-      setPilotFeedbackSaving(false)
+      if (isCurrent()) {
+        scope.activeSubmit = null
+        refreshPilotView(value => value + 1)
+      }
     }
   }
 
@@ -711,7 +771,7 @@ const MinePage: React.FC = () => {
               <View
                 key={`professional-${score}`}
                 className={classnames(styles.pilotScore, professionalValueScore === score && styles.pilotScoreActive)}
-                onClick={() => { setProfessionalValueScore(score); setPilotFeedbackSaved(false) }}
+                onClick={() => { updatePilotDraft({ professionalValueScore: score }) }}
               >
                 <Text>{score}</Text>
               </View>
@@ -725,7 +785,7 @@ const MinePage: React.FC = () => {
               <View
                 key={`emotional-${score}`}
                 className={classnames(styles.pilotScore, emotionalValueScore === score && styles.pilotScoreActive)}
-                onClick={() => { setEmotionalValueScore(score); setPilotFeedbackSaved(false) }}
+                onClick={() => { updatePilotDraft({ emotionalValueScore: score }) }}
               >
                 <Text>{score}</Text>
               </View>
@@ -743,7 +803,7 @@ const MinePage: React.FC = () => {
               <View
                 key={option.id}
                 className={classnames(styles.optionChip, pilotReturnIntent === option.id && styles.optionChipActive)}
-                onClick={() => { setPilotReturnIntent(option.id as 'yes' | 'unsure' | 'no'); setPilotFeedbackSaved(false) }}
+                onClick={() => { updatePilotDraft({ pilotReturnIntent: option.id as 'yes' | 'unsure' | 'no' }) }}
               >
                 <Text className={styles.optionChipText}>{option.label}</Text>
               </View>
@@ -753,14 +813,14 @@ const MinePage: React.FC = () => {
           <Textarea
             className={styles.pilotInput}
             value={pilotMostHelpful}
-            onInput={(event) => { setPilotMostHelpful(event.detail.value); setPilotFeedbackSaved(false) }}
+            onInput={(event) => { updatePilotDraft({ pilotMostHelpful: event.detail.value }) }}
             placeholder="哪一步最有帮助？（选填）"
             maxlength={500}
           />
           <Textarea
             className={styles.pilotInput}
             value={pilotBiggestBlocker}
-            onInput={(event) => { setPilotBiggestBlocker(event.detail.value); setPilotFeedbackSaved(false) }}
+            onInput={(event) => { updatePilotDraft({ pilotBiggestBlocker: event.detail.value }) }}
             placeholder="你现在最大的卡点是什么？（选填）"
             maxlength={500}
           />

@@ -193,9 +193,9 @@ export const apiRequest = async <T>(
   path: string,
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' = 'GET',
   data?: Record<string, unknown>,
-  options: { preferPublicHttps?: boolean; requireCallContainer?: boolean } = {}
+  options: { preferPublicHttps?: boolean; requireCallContainer?: boolean; identityBoundUserId?: string } = {}
 ): Promise<T> => {
-  return apiRequestInternal<T>(path, method, data, true, Boolean(options.preferPublicHttps), Boolean(options.requireCallContainer))
+  return apiRequestInternal<T>(path, method, data, true, Boolean(options.preferPublicHttps), Boolean(options.requireCallContainer), options.identityBoundUserId)
 }
 
 const apiRequestInternal = async <T>(
@@ -204,7 +204,8 @@ const apiRequestInternal = async <T>(
   data: Record<string, unknown> | undefined,
   allowSessionRecovery: boolean,
   preferPublicHttps = false,
-  requireCallContainer = false
+  requireCallContainer = false,
+  identityBoundUserId?: string
 ): Promise<T> => {
   // Long-running/billable POSTs must use one transport attempt only. Racing a
   // 6s callContainer timeout against HTTPS can leave the first request running
@@ -249,9 +250,15 @@ const apiRequestInternal = async <T>(
         console.error('[API] callContainer failed', path, res)
         if (res.statusCode === 401 && allowSessionRecovery && path !== '/api/v1/miniapp/bootstrap') {
           console.warn('[API] session expired, recovering once', path)
-          const recovery = await recoverApiSession()
-          const retry = remapRecoveredIdentity(path, data, recovery)
-          return apiRequestInternal<T>(retry.path, method, retry.data, false, preferPublicHttps, requireCallContainer)
+          const recovery = await recoverApiSession().catch(error => {
+            if (identityBoundUserId) throw new ApiResponseError('身份恢复失败，请重新进入页面', 401, 'IDENTITY_CHANGED')
+            throw error
+          })
+          if (identityBoundUserId && recovery.userId !== identityBoundUserId) {
+            throw new ApiResponseError('账号已变化，请重新操作', 401, 'IDENTITY_CHANGED')
+          }
+          const retry = identityBoundUserId ? { path, data } : remapRecoveredIdentity(path, data, recovery)
+          return apiRequestInternal<T>(retry.path, method, retry.data, false, preferPublicHttps, requireCallContainer, identityBoundUserId)
         }
         throw new ApiResponseError(getErrorMessage(res.data, '服务暂时不可用'), res.statusCode, getErrorCode(res.data))
       }
@@ -285,9 +292,15 @@ const apiRequestInternal = async <T>(
     console.error('[API] request failed', path, response)
     if (response.statusCode === 401 && allowSessionRecovery && path !== '/api/v1/miniapp/bootstrap') {
       console.warn('[API] session expired, recovering once', path)
-      const recovery = await recoverApiSession()
-      const retry = remapRecoveredIdentity(path, data, recovery)
-      return apiRequestInternal<T>(retry.path, method, retry.data, false, preferPublicHttps, requireCallContainer)
+      const recovery = await recoverApiSession().catch(error => {
+        if (identityBoundUserId) throw new ApiResponseError('身份恢复失败，请重新进入页面', 401, 'IDENTITY_CHANGED')
+        throw error
+      })
+      if (identityBoundUserId && recovery.userId !== identityBoundUserId) {
+        throw new ApiResponseError('账号已变化，请重新操作', 401, 'IDENTITY_CHANGED')
+      }
+      const retry = identityBoundUserId ? { path, data } : remapRecoveredIdentity(path, data, recovery)
+      return apiRequestInternal<T>(retry.path, method, retry.data, false, preferPublicHttps, requireCallContainer, identityBoundUserId)
     }
     throw new ApiResponseError(getErrorMessage(response.data, '服务暂时不可用'), response.statusCode, getErrorCode(response.data))
   }

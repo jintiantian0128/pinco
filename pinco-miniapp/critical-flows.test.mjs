@@ -92,7 +92,8 @@ assert.doesNotMatch(
 assert.match(api, /encoding:\s*'base64'/, 'Uploads must read selected files as base64')
 assert.match(api, /res\.statusCode === 401[\s\S]*recoverApiSession\(\)/, 'callContainer 401 must recover the user session')
 assert.match(api, /response\.statusCode === 401[\s\S]*recoverApiSession\(\)/, 'HTTP 401 must recover the user session')
-assert.match(api, /return apiRequestInternal<T>\(retry\.path, method, retry\.data, false, preferPublicHttps, requireCallContainer\)/, 'Session recovery must retry once without leaving the required CloudRun internal route')
+assert.match(api, /return apiRequestInternal<T>\(retry\.path, method, retry\.data, false, preferPublicHttps, requireCallContainer, identityBoundUserId\)/, 'Session recovery must retry once without leaving the required CloudRun internal route')
+assert.equal((api.match(/identityBoundUserId && recovery\.userId !== identityBoundUserId/g)||[]).length,2,'Bound requests must retain the original account across both recovery transports')
 assert.match(api, /nextData\.user_id = replaceClaim/, 'Recovered requests must replace the stale user id')
 assert.match(api, /envVersion === 'develop'[\s\S]*__pincoExpireSessionForTest/, 'Session expiry regression hook must be limited to WeChat develop builds')
 
