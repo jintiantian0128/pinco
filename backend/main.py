@@ -2864,7 +2864,7 @@ CONVERSATION_PROFILE_FIELDS = {
 }
 CONVERSATION_NEED_TYPES = {
     "unknown", "resume_diagnosis", "job_selection", "interview_prep",
-    "application_strategy", "salary_offer", "career_planning",
+    "application_strategy", "salary_offer", "career_planning", "workplace_support",
 }
 NEED_TYPE_REQUIRED_FIELDS = {
     "unknown": ["need_type"],
@@ -2874,6 +2874,7 @@ NEED_TYPE_REQUIRED_FIELDS = {
     "application_strategy": ["target_role", "years_of_experience"],
     "salary_offer": ["offer_details"],
     "career_planning": ["industry_or_background", "target_role"],
+    "workplace_support": [],
 }
 CLARIFICATION_QUESTIONS = {
     "need_type": "你现在最想优先解决哪件事？A. 简历诊断  B. 选择岗位/方向  C. 面试准备  D. 投递策略  E. 薪资或 Offer  F. 职业规划；也可以说其他。",
@@ -3195,6 +3196,12 @@ def apply_conversation_profile_update(
     update = normalize_conversation_profile_update(raw_update)
     old_need_type = profile.get("need_type") or "unknown"
     need_type = update.get("need_type") or old_need_type
+    # A real or hypothetical onboarding turn must not inherit interview intake.
+    # Keep a new interview request (including a question about a 30-day plan).
+    if re.search(r"入职(?:了|后|适应|情境|第|首)|刚入职|新公司.{0,10}(?:主管|负责人|同事)|试用期.{0,6}(?:汇报|复盘)|只想倾诉|先陪我聊聊", user_text) and not re.search(
+        r"面试官|准备面试|模拟面试|面试.{0,6}(?:问|答)|帮我找工作|搜岗位|投简历", user_text
+    ):
+        need_type = "workplace_support"
     if need_type != old_need_type:
         profile["clarification_turns"] = 0
         profile["asked_fields"] = []
@@ -3299,6 +3306,8 @@ def apply_conversation_profile_update(
     }
     if need_type == "resume_diagnosis" and _profile_field_value(profile, "resume_content", user):
         allowed_fields.discard("resume_content")
+    if need_type == "workplace_support":
+        allowed_fields.clear()
     if ask_field not in allowed_fields:
         ask_field = None
     if ask_field and (ask_field in declined or (ask_field in profile.get("asked_fields", []) and not conflict_field)):
@@ -7902,7 +7911,7 @@ used_memory_keys 用于披露本次实际使用了哪类已持久化上下文，
 
 【本轮追问策略与对话画像】
 conversation_profile={json.dumps(conversation_profile, ensure_ascii=False, separators=(',', ':'))}
-本轮用户轮数={conversation_turn_count}。need_type 只能选 unknown/resume_diagnosis/job_selection/interview_prep/application_strategy/salary_offer/career_planning。
+本轮用户轮数={conversation_turn_count}。need_type 只能选 unknown/resume_diagnosis/job_selection/interview_prep/application_strategy/salary_offer/career_planning/workplace_support。入职适应、工作沟通和倾诉选 workplace_support，ask_field 留空。假设入职不更新实际求职进度，倾诉时先回应用户的感受，不评判同事。
 按需求决定必要信息：简历诊断优先检查简历/项目材料与目标岗位；面试准备优先目标岗位与面试轮次；岗位选择/投递策略优先目标方向，工作年限影响建议时再问；Offer 决策优先 Offer 核心条件。城市、在职状态、背景和薪资只有在会明显改变本轮建议时才问。
 追问必须遵守：先给一两句有用的初步判断，再提出一个具体、易回答的问题；每次最多一个问题；优先用选项并允许“其他/不确定/跳过”。只问确实缺失且本轮必要的字段。confirmed_facts 和 career_memory 已有的信息不要重问；user_declined_to_answer 不要再问；“不知道/随便”时明确用一个默认假设继续，不把假设写成事实。整个需求澄清最多 3 轮，后端会强制拦截超限和重复字段。
 如果出现同一字段的新旧事实冲突，指出两种说法并只确认这一点；不要自行选择。不得主动询问或推断年龄、婚育/怀孕、健康等与岗位无关的信息。薪资、离职原因等敏感字段非必要不问；确实需要时说明用途且允许跳过。
@@ -8007,7 +8016,8 @@ confirmed_facts 只能记录用户本轮明确陈述、且能从本轮用户原�
             clarification_question = None
             _clear_clarification_asked_this_turn(conversation_profile, conversation_profile_seed)
         exploring = seeker.exploration(latest_user_text) or conversation_profile.get("need_type") == "career_planning"
-        if (exploring and not search_task and not grounded_override
+        if (exploring and conversation_profile.get("need_type") != "workplace_support"
+                and not search_task and not grounded_override
                 and not any(q.get("reason") == "conflict" for q in conversation_profile.get("open_questions", []))):
             _clear_clarification_asked_this_turn(conversation_profile, conversation_profile_seed)
             question = agent_result.get("exploration_question", "").strip()
