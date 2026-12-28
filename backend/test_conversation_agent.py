@@ -832,6 +832,34 @@ class ConversationAgentTests(unittest.TestCase):
             self.assertNotIn("current_status", result["conversation_profile"]["fields"])
             self.assertEqual(result["conversation_profile"]["confirmed_facts"], [])
 
+    def test_draft_review_uses_only_user_actions_and_does_not_upgrade_scope(self):
+        turns = [{"role": "user", "content": "我用SQL整理60条问题，画了原型，没做归因。"},
+                 {"role": "assistant", "content": "你可以把60条问题归类，独立绘制原型。"},
+                 {"role": "user", "content": "请改成一条能直接写进简历的项目经历"}]
+        self.assertTrue(main._is_evidence_draft(turns[-1]["content"]))
+        self.assertFalse(main._is_evidence_draft("入职第一周周五该交什么"))
+        bad = "用SQL整理60条问题并归类，独立绘制原型。"
+        safe = "用SQL整理60条问题，画了原型。"
+        with patch.object(main, "llm_chat_with_fallback", return_value=safe) as rewrite:
+            self.assertEqual(asyncio.run(main._check_evidence_draft(turns, bad)), safe)
+            self.assertEqual(rewrite.call_count, 1)
+            self.assertEqual(rewrite.call_args.args[0], [turns[0], turns[-1]])
+            self.assertEqual(asyncio.run(main._check_evidence_draft(turns, safe)), safe)
+            self.assertEqual(rewrite.call_count, 1)
+        with patch.object(main, "llm_chat_with_fallback", return_value=bad) as rewrite:
+            answer = asyncio.run(main._check_evidence_draft(turns, bad))
+            self.assertNotIn("独立绘制", answer)
+            self.assertIn("未经确认", answer)
+            self.assertEqual(rewrite.call_count, 1)
+
+    def test_draft_keeps_confirmed_actions_and_future_tense(self):
+        turns = [{"role":"user", "content":"我已把问题分类，独立绘制了原型。"}]
+        self.assertEqual(main._draft_evidence_gaps(turns, "整理并归类，独立绘制原型"), [])
+        self.assertEqual(main._draft_evidence_gaps([], "我打算把这批问题归类。"), [])
+        self.assertEqual(main._draft_evidence_gaps(
+            [{"role":"user", "content":"我还没归类。"}], "我把问题归了类"
+        ), ["已归类"])
+
     def test_onboarding_drops_stale_interview_round_and_can_switch_back(self):
         profile = main.default_conversation_profile()
         profile["need_type"] = "interview_prep"
