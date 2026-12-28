@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Image, Input, ScrollView, Text, View } from '@tarojs/components'
 import Taro, { useDidShow, usePullDownRefresh, useRouter } from '@tarojs/taro'
 import styles from './index.module.scss'
@@ -15,7 +15,11 @@ const BookingChatPage: React.FC = () => {
   usePageAnalytics('booking-chat')
   const router = useRouter()
   const bookingId = String(router.params.booking_id || '')
-  const userProfile = usePincoStore((state) => state.userProfile)
+  const userId = usePincoStore((state) => state.userProfile?.user_id || '')
+  return <BookingChatThread key={JSON.stringify([bookingId, userId])} bookingId={bookingId} userId={userId} />
+}
+
+const BookingChatThread: React.FC<{ bookingId: string; userId: string }> = ({ bookingId, userId }) => {
   const bootstrap = usePincoStore((state) => state.bootstrap)
   const [thread, setThread] = useState<BookingThreadResponse | null>(null)
   const [draft, setDraft] = useState('')
@@ -23,35 +27,59 @@ const BookingChatPage: React.FC = () => {
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
 
+  const alive = useRef(true)
+  const issued = useRef(0)
+  const applied = useRef(0)
+  const sending = useRef(false)
+  const reopening = useRef(false)
+  const imageLoading = useRef(false)
+  const current = useCallback(() => alive.current && (usePincoStore.getState().userProfile?.user_id || '') === userId, [userId])
+
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+      applied.current = ++issued.current
+      if (imageLoading.current) { imageLoading.current = false; Taro.hideLoading() }
+    }
+  }, [])
+
   const load = useCallback(async (quiet = false) => {
-    let userId = usePincoStore.getState().userProfile?.user_id
-    if (!userId) {
-      await bootstrap()
-      userId = usePincoStore.getState().userProfile?.user_id
-    }
-    if (!bookingId || !userId) {
-      if (!quiet) setLoadError('身份或预约信息尚未准备好，请返回后重试。')
-      return
-    }
+    if (!current() || sending.current) return
+    const request = ++issued.current
+    const valid = () => current() && !sending.current && request >= applied.current
     try {
+      if (!userId) {
+        await bootstrap()
+        // Recovered identity remounts the keyed thread and loads its own state.
+        if (valid() && !quiet) setLoadError('身份或预约信息尚未准备好，请返回后重试。')
+        return
+      }
+      if (!bookingId) {
+        if (valid() && !quiet) setLoadError('身份或预约信息尚未准备好，请返回后重试。')
+        return
+      }
       const result = await fetchBookingMessages(bookingId, userId)
+      if (!valid()) return
+      applied.current = request
       setThread(result)
       setLoadError('')
     } catch (error) {
+      if (!valid()) return
       console.error('[BookingChat] load failed', error)
-      if (!quiet) setLoadError(`咨询消息暂时加载失败：${(error as Error)?.message || '请检查网络后重试。'}`)
+      if (!quiet) { applied.current = request; setLoadError(`咨询消息暂时加载失败：${(error as Error)?.message || '请检查网络后重试。'}`) }
     }
-  }, [bookingId, bootstrap])
+  }, [bookingId, userId, bootstrap, current])
 
   useDidShow(() => { load() })
   usePullDownRefresh(() => load().finally(() => Taro.stopPullDownRefresh()))
 
   useEffect(() => {
-    if (!userProfile?.user_id) return
+    if (!userId) return
     load()
     const timer = setInterval(() => load(true), 8000)
     return () => clearInterval(timer)
-  }, [load, userProfile?.user_id])
+  }, [load, userId])
 
   const bookingStatusCode = thread?.booking.status_code || ''
   const isChatConsultation = thread?.booking.consultation_type === 'chat'
@@ -62,18 +90,20 @@ const BookingChatPage: React.FC = () => {
   }, [thread?.messages])
 
   const chooseImage = async () => {
+    if (!current() || sending.current) return
     try {
       const result = await Taro.chooseImage({ count: 1, sizeType: ['compressed'], sourceType: ['album', 'camera'] })
       const filePath = result.tempFilePaths?.[0]
-      if (!filePath) return
+      if (!filePath || !current() || sending.current) return
       const info = await Taro.getFileInfo({ filePath })
+      if (!current() || sending.current) return
       if ((info as any).size > MAX_IMAGE_BYTES) {
         Taro.showToast({ title: '图片需小于 4MB，请压缩后重试', icon: 'none' })
         return
       }
       setPendingImage(filePath)
     } catch (error: any) {
-      if (!String(error?.errMsg || '').includes('cancel')) {
+      if (current() && !String(error?.errMsg || '').includes('cancel')) {
         console.error('[BookingChat] choose image failed', error)
         Taro.showToast({ title: '选择图片失败，请重试', icon: 'none' })
       }
@@ -92,26 +122,44 @@ const BookingChatPage: React.FC = () => {
   }
 
   const send = async () => {
-    const userId = usePincoStore.getState().userProfile?.user_id
-    if (!canChat || !userId || loading || (!draft.trim() && !pendingImage)) return
+    if (!current() || !canChat || !userId || sending.current || (!draft.trim() && !pendingImage)) return
+    sending.current = true
+    applied.current = ++issued.current
+    const request = issued.current
+    const submittedDraft = draft
+    const submittedImage = pendingImage
     setLoading(true)
     try {
-      if (pendingImage) Taro.showLoading({ title: '正在发送…', mask: true })
+      if (submittedImage) { imageLoading.current = true; Taro.showLoading({ title: '正在发送…', mask: true }) }
       const imageFileId = await uploadPendingImage()
-      const result = await sendBookingMessage(bookingId, userId, draft.trim(), imageFileId)
-      setThread((current) => current ? { ...current, booking: result.booking, messages: result.messages } : current)
-      setDraft('')
-      setPendingImage('')
+      if (!current() || request !== issued.current) return
+      const result = await sendBookingMessage(bookingId, userId, submittedDraft.trim(), imageFileId)
+      if (!current() || request !== issued.current) return
+      setThread((previous) => previous ? { ...previous, booking: result.booking, messages: result.messages } : previous)
+      setLoadError('')
+      setDraft((value) => value === submittedDraft ? '' : value)
+      setPendingImage((value) => value === submittedImage ? '' : value)
     } catch (error: any) {
+      if (!current() || request !== issued.current) return
       console.error('[BookingChat] send failed', error)
       Taro.showToast({ title: error?.message || '发送失败，请重试', icon: 'none', duration: 3000 })
     } finally {
-      Taro.hideLoading()
-      setLoading(false)
+      if (imageLoading.current) { imageLoading.current = false; Taro.hideLoading() }
+      if (current() && request === issued.current) {
+        sending.current = false
+        setLoading(false)
+        void load(true)
+      }
     }
   }
 
-  const reopenExpertMarket = () => Taro.navigateTo({ url: '/pages/experts/index' })
+  const reopenExpertMarket = async () => {
+    if (!current() || reopening.current) return
+    reopening.current = true
+    try { await Taro.switchTab({ url: '/pages/experts/index' }) }
+    catch { if (current()) Taro.showToast({ title: '暂时无法打开专家市场，请重试', icon: 'none' }) }
+    finally { reopening.current = false }
+  }
 
   const renderMessage = (message: BookingMessage) => {
     const isMine = message.sender_role === thread?.participant_role
