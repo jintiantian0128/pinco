@@ -210,6 +210,7 @@ const apiRequestInternal = async <T>(
   // Long-running/billable POSTs must use one transport attempt only. Racing a
   // 6s callContainer timeout against HTTPS can leave the first request running
   // and submit a second copy (duplicate LLM charges / ASR quota consumption).
+  const isJobSearch = method === 'POST' && path === '/api/v1/jobs/search'
   const singleShotLongPost = method === 'POST' && (
     path === '/api/v1/chat' || path === '/api/v1/voice/upload'
   )
@@ -226,7 +227,7 @@ const apiRequestInternal = async <T>(
       // enough time to survive a cold start; the caller retries them with the
       // same idempotency key if the transport still fails.
       const callContainerTimeoutMs = path === '/api/v1/miniapp/bootstrap' ? 20000
-        : path.startsWith('/api/v1/chat/tasks') ? 45000 : 6000
+        : path.startsWith('/api/v1/chat/tasks') ? 45000 : isJobSearch ? 25000 : 6000
       let callContainerTimeout: ReturnType<typeof setTimeout> | undefined
       const res = await Promise.race([
         wx.cloud.callContainer({
@@ -273,6 +274,9 @@ const apiRequestInternal = async <T>(
       // The first transport might have consumed the single-use login code.
       // The store obtains a fresh code before making any further attempt.
       if (path === '/api/v1/miniapp/bootstrap' && data?.code) throw callErr
+      // A timed-out read-only search can still be executing upstream. Do not
+      // automatically start a second provider fan-out on a different transport.
+      if (isJobSearch) throw callErr
       console.warn('[API] callContainer exception, will try Taro.request', path, callErr?.errMsg || callErr?.message || callErr)
     }
   }

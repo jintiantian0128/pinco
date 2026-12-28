@@ -18,9 +18,12 @@ function compile(file, imports) {
   return exports
 }
 
-function mount() {
+function mount({ deferSwitch = false } = {}) {
   const requests = []
   const navigations = []
+  const matches = []
+  const tabs = []
+  let finishSwitch
   const hooks = []
   const effects = []
   let hookIndex = 0
@@ -29,6 +32,7 @@ function mount() {
     default: {
       request: options => new Promise((resolve, reject) => requests.push({ ...options, resolve, reject })),
       navigateTo: options => navigations.push(options.url),
+      switchTab: async options => { tabs.push(options.url); if (deferSwitch) return new Promise(resolve => { finishSwitch = resolve }) },
       showToast: noop,
     },
     useLoad: noop,
@@ -58,7 +62,7 @@ function mount() {
     '@tarojs/taro': taro,
     '@/services/api': api,
     '@/services/pinco': services,
-    '@/store/usePincoStore': { usePincoStore: select => select({ userProfile: { user_id: 'test-user' } }) },
+    '@/store/usePincoStore': { usePincoStore: select => select({ userProfile: { user_id: 'test-user' }, isSending: false, seedConversation: async (...args) => { matches.push(args) } }) },
     '@/hooks/usePageAnalytics': { usePageAnalytics: noop },
     '@/utils/job-search': compile('utils/job-search.ts', {}),
     './index.module.scss': { default: {} },
@@ -88,7 +92,7 @@ function mount() {
       },
     }
   }
-  return { requests, navigations, render }
+  return { requests, navigations, render, matches, tabs, resolveSwitch:()=>finishSwitch?.() }
 }
 
 function submitSearch(render) {
@@ -208,4 +212,30 @@ test('network failure does not implicitly broaden the search or suggest an empty
   await first
   assert.doesNotMatch(render().text, /搜全部平台|粘贴已有 JD/)
   assert.match(render().text, /重新搜索/)
+})
+
+
+const assess=(extra={})=>({family:'产品',check:['需核实经验年限：标签1–3年','本科'],conflicts:[],missing:['大模型'],evidence_links:[],exercise:'用一个功能说明为何做、如何取舍、上线后用什么指标验证。',...extra})
+const occurrence=(text,part)=>text.split(part).length-1
+test('ordinary job search is concise; match mode shows only actual term evidence and groups shared conditions',async()=>{
+ const {render,requests}=mount();const p=submitSearch(render);requests[0].resolve({statusCode:200,data:{jobs:[{...fixtureJob,requirements:'标签1–3年；本科',assessment:assess({conflicts:['与学历要求不符']})},{...fixtureJob,title:'第二合成岗位',url:'https://example.com/second',requirements:'本科；SQL',assessment:assess({check:['需核实经验年限：标签1–3年','本科','须掌握SQL'],missing:['大模型','工作流'],evidence_links:[{term:'SQL',id:'synthetic-evidence-id'}]})}]}});await p;let out=render().text;assert.equal(occurrence(out,'需核实经验年限：标签1–3年'),1);assert.doesNotMatch(out,/用一个功能说明|暂无直接的经历关键词重合|已确认经历曾提到/);assert.match(out,/与学历要求不符/);assert.match(out,/须掌握SQL/);assert.match(out,/标签1–3年；本科/)
+ render().click('按经历匹配');out=render().text;assert.equal(requests.length,1);assert.equal(occurrence(out,'部分候选暂无直接的已确认经历关键词'),1);assert.match(out,/已确认经历曾提到 · SQL/);assert.match(out,/共同出现、尚未找到经历同词的术语：大模型/);assert.match(out,/该岗位公开材料中出现、经历尚无直接同词 · 工作流/);assert.doesNotMatch(out,/synthetic-evidence-id|用一个功能说明/);assert.match(out,/不代表能力缺失/)
+ render().click('找岗位');out=render().text;assert.doesNotMatch(out,/已确认经历曾提到/);assert.equal(requests.length,1)
+})
+test('deep match enters existing career agent with query, city, years and honest source scope',async()=>{
+ const {render,requests,matches,tabs}=mount();const p=submitSearch(render);requests[0].resolve({statusCode:200,data:{jobs:[]}});await p;render().click('按经历匹配');await render().click('开始经历匹配与投递建议');assert.deepEqual(tabs,['/pages/conversation/index']);assert.equal(matches.length,1);assert.equal(matches[0][0],'general');assert.match(matches[0][1],/AI产品/);assert.match(matches[0][1],/上海/);assert.match(matches[0][1],/2年/);assert.match(matches[0][1],/深入匹配使用全平台来源/);assert.match(matches[0][1],/确认检索范围/);assert.equal(requests.length,1)
+})
+test('one selected job can be explicitly saved then matched against a real JD in career coaching',async()=>{
+ const {render,requests,navigations}=mount();const p=submitSearch(render);requests[0].resolve({statusCode:200,data:{jobs:[{...fixtureJob,requirements:'本科',assessment:assess()}]}});await p;render().click('按经历匹配');const saving=render().click('保存并匹配此岗');await Promise.resolve();assert.equal(requests.length,2);assert.match(requests[1].url,/workspace\/jobs$/);assert.equal(requests[1].data.source_url,fixtureJob.url);assert.equal(requests[1].data.jd_text,'');requests[1].resolve({statusCode:200,data:{created:true,job:{id:'synthetic-job'}}});await saving;assert.deepEqual(navigations,['/pages/career/index?job=synthetic-job'])
+})
+test('source failure titles are distinct from a complete search with no jobs',async()=>{
+ const {render,requests}=mount();const p=submitSearch(render);requests[0].resolve({statusCode:200,data:{jobs:[],query_analysis:{status:'sources_unavailable',message:'公开岗位来源暂不可用，本次检索未完成'}}});await p;assert.match(render().text,/岗位来源暂不可用/);assert.doesNotMatch(render().text,/暂未找到符合条件的岗位/);const p2=resubmit(render,'重新搜索');requests[1].resolve({statusCode:200,data:{jobs:[],query_analysis:{status:'partial_no_qualified_candidates',message:'部分来源暂不可用'}}});await p2;assert.match(render().text,/部分来源暂不可用/);const p3=resubmit(render,'重新搜索');requests[2].resolve({statusCode:200,data:{jobs:[],query_analysis:{status:'no_qualified_candidates'}}});await p3;assert.match(render().text,/暂未找到符合条件的岗位/)
+})
+
+test('deep match starts its task before navigation promise resolves and prevents rapid duplicate taps',async()=>{
+ const {render,matches,tabs,resolveSwitch}=mount({deferSwitch:true});render().click('按经历匹配')
+ const pending=render().click('开始经历匹配与投递建议')
+ assert.equal(matches.length,1);assert.deepEqual(tabs,['/pages/conversation/index'])
+ await render().click('开始经历匹配与投递建议');assert.equal(matches.length,1)
+ resolveSwitch();await pending
 })

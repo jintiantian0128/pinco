@@ -179,3 +179,66 @@ test('actual MinePage anonymous draft never submits under restored identity',asy
  assert.equal(h.input().props.value,'')
  assert.equal(h.gets.at(-1).options.identityBoundUserId,'B')
 })
+
+
+function jobTransportFixture(cloudMode=true){
+  const calls=[],http=[],budgets=[],timers=[];let resolveCloud,rejectCloud;
+  const cloudPromise=new Promise((a,b)=>{resolveCloud=a;rejectCloud=b});const exports={}
+  const taro={request:async req=>{http.push(req);return {statusCode:200,data:{jobs:[]}}}}
+  const context={exports,require:id=>{assert.equal(id,'@tarojs/taro');return taro},console:{info(){},warn(){},error(){}},setTimeout:(fn,ms)=>{budgets.push(ms);timers.push(fn);return 1},clearTimeout(){},process:{env:{TARO_ENV:cloudMode?'weapp':'h5'}}}
+  if(cloudMode)context.wx={cloud:{callContainer:req=>{calls.push(req);return cloudPromise}}}
+  vm.runInNewContext(apiCode,context);return{api:exports.apiRequest,calls,http,budgets,timers,resolveCloud,rejectCloud}
+}
+const jobTransportPayload={query:'AI产品',city:'上海',years_experience:2,refresh:false}
+test('job search uses one bounded cloud request with adequate cold start budget',async()=>{const h=jobTransportFixture();const p=h.api('/api/v1/jobs/search','POST',jobTransportPayload);assert.equal(h.calls.length,1);assert.deepEqual(h.budgets,[25000]);h.resolveCloud({statusCode:200,data:{jobs:[]}});assert.equal((await p).jobs.length,0);assert.equal(h.http.length,0)})
+for(const result of ['network','503','deadline'])test('job search does not auto duplicate '+result+' request',async()=>{const h=jobTransportFixture();const p=h.api('/api/v1/jobs/search','POST',jobTransportPayload);const checked=assert.rejects(p);if(result==='network')h.rejectCloud(Error('network timeout'));else if(result==='deadline')h.timers[0]();else h.resolveCloud({statusCode:503,data:{detail:'暂不可用'}});await checked;if(result==='deadline'){h.resolveCloud({statusCode:200,data:{jobs:[]}});await Promise.resolve()}assert.equal(h.calls.length,1);assert.equal(h.http.length,0)})
+test('job search without cloud uses one ordinary bounded HTTP request',async()=>{const h=jobTransportFixture(false);await h.api('/api/v1/jobs/search','POST',jobTransportPayload);assert.equal(h.http.length,1);assert.equal(h.http[0].timeout,30000);assert.equal(h.calls.length,0);assert.equal(JSON.stringify(h.http[0].data),JSON.stringify(jobTransportPayload))})
+test('job search preserves exact criteria on explicit session expiration and one recovery',async()=>{const h=apiFixture('cloud','A');const p=await h.api('/api/v1/jobs/search','POST',{...jobTransportPayload,user_id:'A'},{identityBoundUserId:'A'});assert.equal(p.ok,true);assert.equal(h.calls.length,2);assert.equal(h.recoveries(),1);assert.equal(h.httpCalls.length,0);assert.equal(JSON.stringify(h.calls[0].data),JSON.stringify(h.calls[1].data))})
+
+async function supportFixture(t,{strict=false}={}) {
+  const {JSDOM}=await import('jsdom');const dom=new JSDOM('<!doctype html><body></body>',{url:'https://example.test'})
+  globalThis.window=dom.window;globalThis.document=dom.window.document;globalThis.IS_REACT_ACT_ENVIRONMENT=true
+  if(!globalThis.navigator)Object.defineProperty(globalThis,'navigator',{value:dom.window.navigator,configurable:true})
+  const {createRoot}=await import('react-dom/client');const act=React.act||(await import('react-dom/test-utils')).act
+  const store={userProfile:{user_id:'synthetic-user'},bookings:[],notifications:[],jobProgress:[],careerReminders:[],todayTasks:[],membership:null,bootstrap:async()=>{}}
+  const useStore=selector=>selector(store);useStore.getState=()=>store
+  const gets=[],posts=[],toasts=[];const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return{promise,resolve,reject}}
+  const base=tag=>({children,className,onClick,style})=>React.createElement(tag,{className,onClick,style},children)
+  const components={Text:base('span'),View:base('div'),Textarea:()=>null,Picker:base('div'),Switch:({checked,onChange,disabled})=>React.createElement('button',{'data-checked':String(checked),disabled,onClick:()=>onChange({detail:{value:!checked}})},'switch')}
+  const modules={react:React,'@tarojs/components':components,'@tarojs/taro':{useDidShow(){},usePullDownRefresh(){},useShareAppMessage(){},showToast:value=>toasts.push(value)},classnames,'./index.module.scss':new Proxy({}, {get:(_,key)=>key==='__esModule'?undefined:String(key)}),'@/store/usePincoStore':{usePincoStore:useStore},'@/hooks/usePageAnalytics':{usePageAnalytics(){}},'@/services/pinco':{},'@/services/api':{apiRequest:(path,method,data,options)=>{
+    if(!path.startsWith('/api/v1/support/preferences'))return Promise.resolve({})
+    const req={path,method,data,options,...deferred()};(method==='POST'?posts:gets).push(req);return req.promise
+  }}}
+  const exports={};vm.runInNewContext(mineCode,{exports,require:id=>{assert.ok(id in modules,id);return modules[id]},console:{warn(){},error(){}}})
+  const el=document.createElement('div');document.body.append(el);const root=createRoot(el)
+  const render=()=>act(async()=>root.render(strict?React.createElement(React.StrictMode,null,React.createElement(exports.default)):React.createElement(exports.default)))
+  t.after(async()=>{await act(async()=>root.unmount());el.remove();dom.window.close()})
+  await render()
+  const card=()=>[...el.querySelectorAll('.card')].find(x=>x.querySelector('.cardTitle')?.textContent==='学姐怎样陪你')
+  const modes=()=>[...card().querySelectorAll('.optionChip')].filter(x=>['先听我说','先接住，再行动','直接给行动','坦率点醒我'].includes(x.textContent))
+  const switches=()=>[...card().querySelectorAll('button[data-checked]')]
+  const confirmedLabel=label=>[...card().querySelectorAll('.settingRow')].find(row=>row.querySelector('.settingLabel')?.textContent===label)?.textContent
+  const click=node=>act(async()=>{assert.ok(node);node.click()})
+  return{gets,posts,toasts,card,modes,switches,confirmedLabel,click,settle:(req,value)=>act(async()=>req.resolve(value)),reject:(req,error)=>act(async()=>req.reject(error)),retry:()=>[...card().querySelectorAll('.optionChip')].find(x=>x.textContent==='重新读取陪伴偏好')}
+}
+const remoteSupport={mode:'direct',follow_up_enabled:false,memory_consent:true}
+test('actual Mine support controls cannot post defaults before authoritative first GET',async t=>{
+  const h=await supportFixture(t);await h.click(h.modes()[0]);assert.equal(h.posts.length,0);assert.equal(h.switches().length,0);assert.match(h.card().textContent,/同步陪伴偏好/)
+  await h.settle(h.gets[0],remoteSupport);assert.equal(h.switches()[0].dataset.checked,'false');assert.equal(h.switches()[1].dataset.checked,'true');assert.match(h.modes()[3].className,/optionChipActive/)
+  await h.click(h.modes()[0]);assert.equal(h.posts.length,1);assert.deepEqual(JSON.parse(JSON.stringify(h.posts[0].data)),{user_id:'synthetic-user',mode:'listen',follow_up_enabled:false,memory_consent:true});assert.equal(h.switches().length,0);assert.match(h.confirmedLabel('允许记住倾诉正文'),/上次确认：已开启/);assert.match(h.confirmedLabel('低落时隔天问候'),/上次确认：已关闭/);await h.click(h.modes()[2]);assert.equal(h.posts.length,1)
+  await h.settle(h.posts[0],{...remoteSupport,mode:'listen'});assert.match(h.modes()[0].className,/optionChipActive/);assert.match(h.card().textContent,/已保存服务端确认/);assert.equal(h.switches()[1].disabled,false)
+})
+test('actual Mine first GET failure and malformed read block writes and allow retry',async t=>{
+  const h=await supportFixture(t);await h.reject(h.gets[0],Error('offline'));assert.match(h.card().textContent,/暂未同步/);await h.click(h.modes()[2]);assert.equal(h.posts.length,0);await h.click(h.retry());assert.equal(h.gets.length,2);await h.settle(h.gets[1],{mode:'listen'});assert.equal(h.switches().length,0);await h.click(h.retry());await h.settle(h.gets[2],remoteSupport);assert.equal(h.switches()[1].dataset.checked,'true');assert.equal(h.switches()[1].disabled,false)
+})
+test('actual Mine lost write receipt shows previous confirmed memory, then rechecks server instead of claiming failed or saved',async t=>{
+  const h=await supportFixture(t);await h.settle(h.gets[0],remoteSupport);await h.click(h.switches()[1]);assert.equal(h.posts.length,1);assert.equal(h.posts[0].data.memory_consent,false);assert.equal(h.switches().length,0);assert.match(h.confirmedLabel('允许记住倾诉正文'),/上次确认：已开启/);await h.reject(h.posts[0],Error('offline'))
+  assert.equal(h.gets.length,2);assert.equal(h.switches().length,0);assert.match(h.confirmedLabel('允许记住倾诉正文'),/上次确认：已开启/);assert.match(h.card().textContent,/保存结果未确认/);assert.match(h.toasts.at(-1).title,/未确认/)
+  await h.settle(h.gets[1],{...remoteSupport,memory_consent:false});assert.equal(h.switches()[1].dataset.checked,'false');assert.equal(h.switches()[1].disabled,false);assert.match(h.card().textContent,/已重新核对/);assert.equal(h.posts.length,1);assert.equal(h.toasts.some(x=>x.title==='陪伴偏好已保存'),false)
+})
+test('actual Mine failed recheck remains uncertain and disabled until actual successful retry',async t=>{
+  const h=await supportFixture(t);await h.settle(h.gets[0],remoteSupport);await h.click(h.switches()[1]);await h.reject(h.posts[0],Error('offline'));await h.reject(h.gets[1],Error('offline'));assert.match(h.card().textContent,/仍未确认/);assert.equal(h.switches().length,0);assert.match(h.confirmedLabel('允许记住倾诉正文'),/上次确认：已开启/);await h.click(h.modes()[1]);assert.equal(h.posts.length,1);await h.click(h.retry());await h.settle(h.gets[2],remoteSupport);assert.equal(h.switches()[1].dataset.checked,'true');assert.equal(h.switches()[1].disabled,false)
+})
+test('actual Mine newer same-user StrictMode GET and successful write cannot be overwritten by old effect GET',async t=>{
+  const h=await supportFixture(t,{strict:true});assert.equal(h.gets.length,2);await h.settle(h.gets[1],remoteSupport);await h.click(h.switches()[1]);await h.settle(h.posts[0],{...remoteSupport,memory_consent:false});assert.equal(h.switches()[1].dataset.checked,'false');await h.settle(h.gets[0],{mode:'listen',follow_up_enabled:true,memory_consent:true});assert.equal(h.switches()[0].dataset.checked,'false');assert.equal(h.switches()[1].dataset.checked,'false');assert.match(h.modes()[3].className,/optionChipActive/)
+})

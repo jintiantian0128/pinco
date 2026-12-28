@@ -1,4 +1,4 @@
-import { savedCandidate, routeValue, searchFeedback } from '@/utils/job-search'
+import { savedCandidate, routeValue, searchFeedback, buildJobSearchPrompt } from '@/utils/job-search'
 import React, { useEffect, useRef, useState } from 'react'
 import { Picker, ScrollView, Text, Textarea, View } from '@tarojs/components'
 import Taro, { useLoad } from '@tarojs/taro'
@@ -38,10 +38,12 @@ const describeSearchError = (error: unknown) => {
 
 const JobSearchPage: React.FC = () => {
   usePageAnalytics('job-search')
+  const [mode, setMode] = useState<'search' | 'match'>('search')
   const [query, setQuery] = useState('')
   const [experienceIndex, setExperienceIndex] = useState(0)
   const requestNo = useRef(0)
   const openingCoach = useRef(false)
+  const openingMatch = useRef(false)
   const [city, setCity] = useState('不限')
   const [platform, setPlatform] = useState<JobPlatform | 'all'>('all')
   const [results, setResults] = useState<JobSearchResult[]>([])
@@ -49,19 +51,27 @@ const JobSearchPage: React.FC = () => {
   const [submitted, setSubmitted] = useState<{keyword: string; refresh: boolean} | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [sourceIssue, setSourceIssue] = useState('')
   const searched = !!submitted
   const cities = CITY_OPTIONS.includes(city) ? CITY_OPTIONS : [...CITY_OPTIONS, city]
   const userId = usePincoStore((state) => state.userProfile?.user_id)
   const openConversation = usePincoStore((state) => state.openConversation)
   const jdAnalyze = usePincoStore((state) => state.jdAnalyze)
+  const seedConversation = usePincoStore((state) => state.seedConversation)
+  const isSending = usePincoStore((state) => state.isSending)
 
-  const saveJob = async (job: JobSearchResult) => {
+  const saveJob = async (job: JobSearchResult, directCoach = false) => {
     if (!userId || !job.url) return
     try {
       const response = await apiRequest<any>('/api/v1/workspace/jobs', 'POST', {
         user_id: userId,
         ...savedCandidate(job),
       })
+      if (!response?.job?.id) throw new Error('未取得岗位保存回执，请重试')
+      if (directCoach) {
+        await Taro.navigateTo({ url: '/pages/career/index?job=' + encodeURIComponent(response.job.id) })
+        return
+      }
       const dialog = await Taro.showModal({ title: response.created ? '已保存岗位' : '这个岗位已保存', content: '可补全岗位原文、练习面试或记录投递结果。', confirmText: '岗位辅导', cancelText: '继续看' })
       if (dialog.confirm) Taro.navigateTo({ url: '/pages/career/index?job=' + encodeURIComponent(response.job.id) })
     } catch (error: any) {
@@ -81,11 +91,31 @@ const JobSearchPage: React.FC = () => {
     }
   }
 
+  const openDeepMatch = async () => {
+    if (openingMatch.current || isSending) return
+    openingMatch.current = true
+    try {
+      const conditions = [city === '不限' ? '本次城市不限' : `本次目标城市：${city}`,
+        experienceIndex === 0 ? '工作经验以已确认档案为准' : experienceIndex === 1 ? '搜索页未限定经验，深入匹配请先核对年限，不修改职业档案' : `本次工作年限：${experienceIndex - 2}年`,
+        platform === 'all' ? '' : `当前搜索页选了${platformLabel(platform)}；深入匹配使用全平台来源，请让我先确认检索范围`
+      ].filter(Boolean)
+      const prompt = `请按我的背景推荐岗位并给出投递优先级。${buildJobSearchPrompt(query)}
+${conditions.join('；')}。请先让我确认检索范围，结合真实岗位要求及已确认经历，区分相关证据和待核验项；信息不足时不要给虚假匹配分，深度辅导基于真实JD。`
+      // Start the store task synchronously before switching tabs. Some WeChat
+      // versions complete navigation without resolving the old page's promise.
+      const matchTask = seedConversation('general', prompt, '岗位匹配与投递建议')
+      await Promise.all([matchTask, Taro.switchTab({ url: '/pages/conversation/index' })])
+    } catch {
+      Taro.showToast({ title: '暂时无法开启岗位匹配，请重试', icon: 'none' })
+    } finally { openingMatch.current = false }
+  }
+
   const invalidate = () => {
     requestNo.current++
     setResults([])
     setError('')
     setNotice('')
+    setSourceIssue('')
     setLoading(false)
   }
 
@@ -129,6 +159,10 @@ const JobSearchPage: React.FC = () => {
       const filtered = resp.jobs.filter((job) => job.verified_source && job.url)
       setResults(filtered)
       setNotice(searchFeedback(resp.query_analysis, filtered.length > 0))
+      const providers = (resp.query_analysis?.providers || []).filter(p => p.provider !== 'daily_index')
+      const failed = providers.filter(p => !p.ok).length
+      setSourceIssue(resp.query_analysis?.status === 'sources_unavailable' || (failed > 0 && failed === providers.length) ? 'all'
+        : resp.query_analysis?.status === 'partial_no_qualified_candidates' || failed > 0 ? 'partial' : '')
     } catch (err) {
       if (requestId !== requestNo.current) return
       setError('搜索请求失败，' + describeSearchError(err))
@@ -154,8 +188,19 @@ const JobSearchPage: React.FC = () => {
     return map[p] || '#6B7280'
   }
 
+  const commonCheck = results.length > 1 ? (results[0].assessment?.check || []).filter(check => results.every(job => job.assessment?.check.includes(check))) : []
+  const noEvidence = results.some(job => job.assessment && !job.assessment.evidence_links.length)
+  const sharedMissing = results.length > 1 ? (results[0].assessment?.missing || []).filter(term => results.every(job => job.assessment?.missing.includes(term))) : []
   return (
     <View className={styles.page}>
+      <View className={styles.modeRow}>
+        <View className={`${styles.platformTab} ${mode === 'search' ? styles.platformTabActive : ''}`} onClick={() => setMode('search')}><Text>找岗位</Text></View>
+        <View className={`${styles.platformTab} ${mode === 'match' ? styles.platformTabActive : ''}`} onClick={() => setMode('match')}><Text>按经历匹配</Text></View>
+      </View>
+      {mode === 'match' && <View className={styles.matchIntro}>
+        <Text className={styles.jobSource}>下方仅为关键词初筛，不是能力或录用概率判断。可按经历找岗位，或点「保存并匹配此岗」补全真实JD，进入岗位辅导。</Text>
+        <View className={styles.hotTag} onClick={openDeepMatch}><Text>开始经历匹配与投递建议</Text></View>
+      </View>}
       <View className={styles.searchBar}>
         <Textarea
           className={styles.searchInput}
@@ -212,6 +257,9 @@ const JobSearchPage: React.FC = () => {
       <ScrollView className={styles.results} scrollY>
         <View className={styles.resultBody}>
         {!loading && !!results.length && !!notice && <Text className={styles.warning}>{notice}</Text>}
+        {!loading && !error && !!commonCheck.length && <Text className={styles.warning}>本页候选共同待核对 · {commonCheck.join('；')}</Text>}
+        {mode === 'match' && !loading && !error && noEvidence && <Text className={styles.warning}>部分候选暂无直接的已确认经历关键词，不能据此判断能力；可补充经历或打开JD进一步核验。</Text>}
+        {mode === 'match' && !loading && !error && !!sharedMissing.length && <Text className={styles.warning}>本页共同出现、尚未找到经历同词的术语：{sharedMissing.join('、')}（不代表能力缺失）</Text>}
         {loading && (
           <View className={styles.loadingState}>
             <Text className={styles.loadingText}>正在搜索 {platform !== 'all' ? platformLabel(platform) : '全平台'} 岗位...</Text>
@@ -220,7 +268,7 @@ const JobSearchPage: React.FC = () => {
 
         {!loading && searched && results.length === 0 && (
           <View className={styles.emptyState}>
-            <Text className={styles.emptyTitle}>{error ? '搜索失败' : notice ? '暂未获得匹配岗位' : '暂未找到符合条件的岗位'}</Text>
+            <Text className={styles.emptyTitle}>{error ? '搜索失败' : sourceIssue === 'all' ? '岗位来源暂不可用' : sourceIssue === 'partial' ? '部分来源暂不可用' : notice ? '暂未获得匹配岗位' : '暂未找到符合条件的岗位'}</Text>
             <Text className={styles.emptyDesc}>{error || notice || '可以换个关键词，或调整城市和工作经验。'}</Text>
             <View className={styles.searchButton} onClick={() => doSearch(query, error || notice ? submitted?.refresh : true)}>
               <Text>{error || notice ? '重新搜索' : '补查公开来源'}</Text>
@@ -264,19 +312,19 @@ const JobSearchPage: React.FC = () => {
             </View>
             <Text className={styles.jobSummary}>{job.match_kind || '搜索线索'} · {job.summary}</Text>
             {job.requirements && <Text className={styles.jobSummary}>要求摘要 · {job.requirements}</Text>}
-            {job.assessment && <View className={styles.fit}>
+            {job.assessment && (job.assessment.conflicts.length > 0 || job.assessment.check.some(x => !commonCheck.includes(x)) || (mode === 'match' && (job.assessment.evidence_links.length > 0 || (job.assessment.missing || []).some(x => !sharedMissing.includes(x))))) && <View className={styles.fit}>
               {!!job.assessment.conflicts.length && <Text className={styles.warning}>{job.assessment.conflicts.join('；')}</Text>}
-              <Text>{job.assessment.evidence_links.length ? '经历中也提到 ' + job.assessment.evidence_links.map(item => item.term).join('、') : '暂无直接的经历关键词重合，不能据此判断能力。'}</Text>
-              {!!job.assessment.check.length && <Text>先核对 · {job.assessment.check.join('；')}</Text>}
-              <Text>练习建议 · {job.assessment.exercise}</Text>
+              {!!job.assessment.check.filter(x => !commonCheck.includes(x)).length && <Text>待核对 · {job.assessment.check.filter(x => !commonCheck.includes(x)).join('；')}</Text>}
+              {mode === 'match' && !!job.assessment.evidence_links.length && <Text>已确认经历曾提到 · {job.assessment.evidence_links.map(item => item.term).join('、')}（词面初筛，需核对实际深度）</Text>}
+              {mode === 'match' && !!(job.assessment.missing || []).filter(x => !sharedMissing.includes(x)).length && <Text>该岗位公开材料中出现、经历尚无直接同词 · {(job.assessment.missing || []).filter(x => !sharedMissing.includes(x)).join('、')}（不代表能力缺失）</Text>}
             </View>}
             {job.source_status === 'indexed_detail' && <Text className={styles.jobSource}>公开详情采集于 {job.retrieved_at?.slice(0, 16).replace('T', ' ')} · 以原页为准</Text>}
             <View className={styles.jobFooter}>
               <Text className={styles.jobSource}>来源: {job.source}</Text>
               {job.verified_source && <Text className={styles.jobSource}> · 带来源候选，请打开确认在招</Text>}
               <View className={styles.jobFooterActions}>
-                <View className={styles.linkButton} onClick={() => saveJob(job)}>
-                  <Text className={styles.linkButtonText}>保存岗位</Text>
+                <View className={styles.linkButton} onClick={() => saveJob(job, mode === 'match')}>
+                  <Text className={styles.linkButtonText}>{mode === 'match' ? '保存并匹配此岗' : '保存岗位'}</Text>
                 </View>
                 <View className={styles.linkButton} onClick={async () => {
                   if (!job.url) return

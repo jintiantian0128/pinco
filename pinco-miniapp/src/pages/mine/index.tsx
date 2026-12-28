@@ -50,6 +50,18 @@ const newPilotScope = (userId: string) => ({
   mounted: true,
 })
 
+const SUPPORT_MODES = ['listen', 'listen_then_action', 'action', 'direct'] as const
+type SupportMode = typeof SUPPORT_MODES[number]
+type SupportPreferences = { mode: SupportMode; follow_up_enabled: boolean; memory_consent: boolean }
+type SupportPhase = 'idle' | 'loading' | 'ready' | 'saving' | 'retry' | 'rechecking'
+const decodeSupportPreferences = (value: unknown): SupportPreferences => {
+  if (!value || typeof value !== 'object') throw new Error('陪伴偏好返回无效')
+  const data = value as Partial<SupportPreferences>
+  if (!data.mode || !SUPPORT_MODES.includes(data.mode) || typeof data.follow_up_enabled !== 'boolean' || typeof data.memory_consent !== 'boolean') throw new Error('陪伴偏好返回无效')
+  return { mode: data.mode, follow_up_enabled: data.follow_up_enabled, memory_consent: data.memory_consent }
+}
+const newSupportScope = (userId: string) => ({ userId, mounted: true, revision: 0, confirmed: null as SupportPreferences | null, phase: 'idle' as SupportPhase, uncertain: false, note: '' })
+
 const MinePage: React.FC = () => {
   usePageAnalytics('mine')
   const bookings = usePincoStore((state) => state.bookings)
@@ -85,9 +97,36 @@ const MinePage: React.FC = () => {
   const [triageTime, setTriageTime] = useState('2小时')
   const [triageMaterials, setTriageMaterials] = useState<string[]>(['简历'])
   const [triageAnxiety, setTriageAnxiety] = useState('简历没回音')
-  const [supportMode, setSupportMode] = useState('listen_then_action')
-  const [supportFollowUp, setSupportFollowUp] = useState(true)
-  const [supportMemory, setSupportMemory] = useState(false)
+  const supportUserId = userProfile?.user_id || ''
+  const supportScopeRef = useRef(newSupportScope(supportUserId))
+  const [, refreshSupportView] = useState(0)
+  if (supportScopeRef.current.userId !== supportUserId) supportScopeRef.current = newSupportScope(supportUserId)
+  const supportScope = supportScopeRef.current
+  const supportPreferences = supportScope.confirmed
+  const supportEditable = supportScope.phase === 'ready' && Boolean(supportPreferences)
+  const supportScopeCurrent = (scope: ReturnType<typeof newSupportScope>) => scope.mounted && supportScopeRef.current === scope && (usePincoStore.getState().userProfile?.user_id || '') === scope.userId
+  const redrawSupport = () => refreshSupportView(value => value + 1)
+  const loadSupportPreferences = async (scope = supportScope) => {
+    if (!supportScopeCurrent(scope) || !scope.userId || ['loading', 'rechecking', 'saving'].includes(scope.phase)) return
+    const request = ++scope.revision
+    const current = () => supportScopeCurrent(scope) && request === scope.revision
+    scope.phase = scope.uncertain ? 'rechecking' : 'loading'
+    scope.note = scope.uncertain ? '保存结果未确认，正在重新核对服务端偏好…' : '正在同步陪伴偏好…'
+    redrawSupport()
+    try {
+      const result = await apiRequest<SupportPreferences>(`/api/v1/support/preferences?user_id=${encodeURIComponent(scope.userId)}`, 'GET', undefined, { identityBoundUserId: scope.userId })
+      if (!current()) return
+      scope.confirmed = decodeSupportPreferences(result)
+      scope.phase = 'ready'
+      scope.note = scope.uncertain ? '已重新核对服务端当前偏好，可按需再次修改。' : '已同步当前陪伴偏好。'
+      scope.uncertain = false
+    } catch (error) {
+      if (!current()) return
+      console.warn('[Mine] load support preferences failed', error)
+      scope.phase = 'retry'
+      scope.note = scope.uncertain ? '保存结果仍未确认，显示上次确认值。请重新核对后再修改。' : '陪伴偏好暂未同步，请重新读取后再修改。'
+    } finally { if (current()) redrawSupport() }
+  }
   const [reviewBookingId, setReviewBookingId] = useState('')
   const [reviewScore, setReviewScore] = useState(5)
   const [reviewComment, setReviewComment] = useState('')
@@ -197,15 +236,11 @@ const MinePage: React.FC = () => {
   }
 
   useEffect(() => {
-    if (!userProfile?.user_id) return
-    apiRequest<any>(`/api/v1/support/preferences?user_id=${encodeURIComponent(userProfile.user_id)}`)
-      .then((preferences) => {
-        setSupportMode(preferences.mode || 'listen_then_action')
-        setSupportFollowUp(preferences.follow_up_enabled !== false)
-        setSupportMemory(Boolean(preferences.memory_consent))
-      })
-      .catch((error) => console.warn('[Mine] load support preferences failed', error))
-  }, [userProfile?.user_id])
+    const scope = supportScopeRef.current
+    scope.mounted = true
+    void loadSupportPreferences(scope)
+    return () => { scope.mounted = false; scope.revision++; scope.phase = 'idle' }
+  }, [supportUserId])
 
   useEffect(() => {
     const scope = pilotScopeRef.current
@@ -277,27 +312,33 @@ const MinePage: React.FC = () => {
     }
   }
 
-  const saveSupportPreferences = async (next: { mode?: string; followUp?: boolean; memory?: boolean }) => {
-    const userId = await ensureMineUserId()
-    if (!userId) return
-    const mode = next.mode ?? supportMode
-    const followUp = next.followUp ?? supportFollowUp
-    const memory = next.memory ?? supportMemory
-    setSupportMode(mode)
-    setSupportFollowUp(followUp)
-    setSupportMemory(memory)
+  const saveSupportPreferences = async (next: Partial<SupportPreferences>) => {
+    const scope = supportScope
+    if (!supportScopeCurrent(scope) || !scope.userId || scope.phase !== 'ready' || !scope.confirmed) return
+    const requested = { ...scope.confirmed, ...next }
+    if (requested.mode === scope.confirmed.mode && requested.follow_up_enabled === scope.confirmed.follow_up_enabled && requested.memory_consent === scope.confirmed.memory_consent) return
+    const request = ++scope.revision
+    const current = () => supportScopeCurrent(scope) && request === scope.revision
+    scope.phase = 'saving'
+    scope.note = '正在保存，当前显示上次确认值…'
+    redrawSupport()
     try {
-      await apiRequest('/api/v1/support/preferences', 'POST', {
-        user_id: userId,
-        mode,
-        follow_up_enabled: followUp,
-        memory_consent: memory,
-      })
+      const result = await apiRequest<SupportPreferences>('/api/v1/support/preferences', 'POST', { user_id: scope.userId, ...requested }, { identityBoundUserId: scope.userId })
+      if (!current()) return
+      scope.confirmed = decodeSupportPreferences(result)
+      scope.phase = 'ready'
+      scope.note = '已保存服务端确认的陪伴偏好。'
       Taro.showToast({ title: '陪伴偏好已保存', icon: 'none' })
     } catch (error) {
+      if (!current()) return
       console.error('[Mine] save support preferences failed', error)
-      Taro.showToast({ title: '保存失败，请稍后重试', icon: 'none' })
-    }
+      scope.uncertain = true
+      scope.phase = 'retry'
+      scope.note = '保存结果未确认，正在重新核对服务端偏好…'
+      Taro.showToast({ title: '保存结果未确认，正在核对', icon: 'none' })
+      // A lost receipt may hide a successful write, so read instead of resending.
+      void loadSupportPreferences(scope)
+    } finally { if (supportScopeCurrent(scope)) redrawSupport() }
   }
 
   const deleteMyAccount = async () => {
@@ -723,6 +764,8 @@ const MinePage: React.FC = () => {
         <View className={styles.card}>
           <Text className={styles.cardTitle}>学姐怎样陪你</Text>
           <Text className={styles.cardDesc}>同一句“我又挂了”，有人想先被听见，有人想马上复盘。你可以随时改变。</Text>
+          <Text className={styles.cardDesc}>{supportScope.note || '陪伴偏好尚未同步，暂不可修改。'}</Text>
+          {supportScope.phase === 'retry' && <View className={styles.optionChip} onClick={() => loadSupportPreferences()}><Text className={styles.optionChipText}>重新读取陪伴偏好</Text></View>}
           <View className={styles.optionRowWrap}>
             {[
               { id: 'listen', label: '先听我说' },
@@ -732,8 +775,9 @@ const MinePage: React.FC = () => {
             ].map((option) => (
               <View
                 key={option.id}
-                className={classnames(styles.optionChip, supportMode === option.id && styles.optionChipActive)}
-                onClick={() => saveSupportPreferences({ mode: option.id })}
+                className={classnames(styles.optionChip, supportPreferences?.mode === option.id && styles.optionChipActive)}
+                style={{ opacity: supportEditable ? 1 : 0.5 }}
+                onClick={() => saveSupportPreferences({ mode: option.id as SupportMode })}
               >
                 <Text className={styles.optionChipText}>{option.label}</Text>
               </View>
@@ -744,14 +788,14 @@ const MinePage: React.FC = () => {
               <Text className={styles.settingLabel}>低落时隔天问候</Text>
               <Text className={styles.cardDesc}>状态打卡 ≤2 分时安排一次跟进</Text>
             </View>
-            <Switch checked={supportFollowUp} onChange={(event) => saveSupportPreferences({ followUp: event.detail.value })} color="#EC4899" />
+            {supportPreferences && supportEditable ? <Switch checked={supportPreferences.follow_up_enabled} onChange={(event) => saveSupportPreferences({ follow_up_enabled: event.detail.value })} color="#EC4899" /> : <Text className={styles.cardDesc}>{supportPreferences ? `上次确认：${supportPreferences.follow_up_enabled ? '已开启' : '已关闭'}` : '未同步'}</Text>}
           </View>
           <View className={styles.settingRow}>
             <View>
               <Text className={styles.settingLabel}>允许记住倾诉正文</Text>
               <Text className={styles.cardDesc}>默认关闭；关闭时只存状态分数和事件类型</Text>
             </View>
-            <Switch checked={supportMemory} onChange={(event) => saveSupportPreferences({ memory: event.detail.value })} color="#EC4899" />
+            {supportPreferences && supportEditable ? <Switch checked={supportPreferences.memory_consent} onChange={(event) => saveSupportPreferences({ memory_consent: event.detail.value })} color="#EC4899" /> : <Text className={styles.cardDesc}>{supportPreferences ? `上次确认：${supportPreferences.memory_consent ? '已开启' : '已关闭'}` : '未同步'}</Text>}
           </View>
           <Text className={styles.cardDesc}>出现自伤风险时，Pinco 会优先提示联系可信任的人、12356 心理援助热线及紧急服务；Pinco 不替代医疗或危机干预。</Text>
         </View>

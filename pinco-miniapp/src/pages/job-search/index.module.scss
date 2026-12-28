@@ -263,3 +263,21 @@
   gap: 16rpx;
   margin-top: 24rpx;
 }
+
+
+.modeRow {
+  display: flex;
+  align-items: center;
+  gap: 8rpx;
+  padding: 16rpx $page-padding 4rpx;
+  background: $color-bg-card;
+}
+
+.matchIntro {
+  display: flex;
+  flex-direction: column;
+  gap: 10rpx;
+  padding: 12rpx $page-padding 8rpx;
+  background: $color-bg-card;
+  line-height: $line-height-loose;
+}
