@@ -7400,8 +7400,9 @@ JD：\n{jd_text}\n
                 if isinstance(step_error, HTTPException) and step_error.status_code == 409:
                     raise
                 timed_out = isinstance(step_error, (asyncio.TimeoutError, harness.BudgetExceeded))
-                step["error"] = {"code": "BUDGET_LIMIT" if timed_out else "STEP_FAILED",
-                                 "message": "已达到执行时间或用量上限。" if timed_out else "工具调用或结果解析失败。"}
+                unavailable = isinstance(step_error, harness.JobSourcesUnavailable)
+                step["error"] = {"code": "JOB_SOURCES_UNAVAILABLE" if unavailable else "BUDGET_LIMIT" if timed_out else "STEP_FAILED",
+                                 "message": "公开岗位来源暂不可用，本次无法判断有没有合适岗位，搜索条件已保留。" if unavailable else "已达到执行时间或用量上限。" if timed_out else "工具调用或结果解析失败。"}
                 _persist_task_step(user_id, task, step_id, "failed", error=step["error"])
                 task["status"] = "failed"
                 task["failure"] = {"step_id": step_id, **step["error"]}
@@ -7487,11 +7488,15 @@ def render_agent_task_result(task: Dict[str, Any]) -> str:
     outputs = task.get("outputs") or {}
     if task.get("type") == "job_recommendation":
         jobs = (outputs.get("verify") or {}).get("verified_jobs") or []
+        search = outputs.get("search", {})
         if not jobs:
-            error = "补充检索决策失败。" if (outputs.get("search") or {}).get("decision_error") else ""
+            if search.get("source_incomplete"):
+                return "本次部分查询来源未完整返回，未取得可核验候选，不能判断市场没有岗位。请稍后重新检索。"
+            error = "补充检索决策失败。" if search.get("decision_error") else ""
             return error + "本次没有找到同时满足来源、城市与字段核验的岗位。可以调整岗位条件后重新发起，或稍后再试。"
         lines = ["按已保存的求职画像完成搜索与规则校验。以下是优先级候选（分数用于初筛，不是录用概率）："]
-        search = outputs.get("search", {})
+        if search.get("source_incomplete"):
+            lines.append("本次部分查询来源未完整返回，以下候选可能不完整。")
         if task.get("outcome") == "partial":
             lines.append(f"目标 {harness.target_count(task['inputs'].get('request', ''))} 个，仅核验通过 {len(jobs)} 个。")
         if len(search.get("tried", [])) > 1:
@@ -7902,7 +7907,7 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                                   and market.candidate_location_matches(job.model_dump(), search_task.get("city"))]
                 query_analysis = result.query_analysis
                 providers = [p for p in (query_analysis or {}).get("providers", []) if p.get("provider") != "daily_index"]
-                search_succeeded = bool(search_results) or not providers or any(p.get("ok") for p in providers)
+                search_succeeded = bool(search_results) or (not providers or all(p.get("ok") for p in providers))
             except Exception as e:
                 print(f"[Chat] Auto search failed: {e}")
 
@@ -9727,17 +9732,33 @@ async def search_jobs(request: JobSearchRequest):
         deduplicated.append(job)
     deduplicated.sort(key=lambda j: (bool(j.assessment["conflicts"]), -len(j.assessment["evidence_links"])))
     deduplicated = deduplicated[:limit]
+    external = [p for p in provider_status if p["provider"] != "daily_index"]
+    incomplete = any(not p.get("ok") for p in external)
+    unavailable = bool(external) and all(not p.get("ok") for p in external)
+    if deduplicated:
+        search_status = "source_linked_candidates"
+        search_message = ("部分公开来源暂不可用，以下仅为已取得的候选；请打开原页确认有效期" if incomplete
+                          else "仅展示含招聘主体、职位信号和来源链接的候选；仍需打开确认有效期")
+    elif unavailable:
+        search_status = "sources_unavailable"
+        search_message = "公开岗位来源暂不可用，本次检索未完成，不能判断市场没有岗位，请稍后重试"
+    elif incomplete:
+        search_status = "partial_no_qualified_candidates"
+        search_message = "部分公开岗位来源暂不可用，本次未获得可核验候选，结果不完整，请稍后重试"
+    else:
+        search_status = "no_qualified_candidates"
+        search_message = "当前没有拿到足够可信的岗位候选，请调整关键词或稍后重试"
 
     return JobSearchResponse(
         query=query,
         total=len(deduplicated),
         query_analysis={
-            "status": "source_linked_candidates" if deduplicated else "no_qualified_candidates",
+            "status": search_status,
             "providers": provider_status,
             "index_ttl_hours": 48,
             "index_experience_filtered": before_years - len(indexed),
             "refresh_attempted": request.refresh or not bool(indexed),
-            "message": "仅展示含招聘主体、职位信号和来源链接的候选；仍需打开确认有效期" if deduplicated else "当前没有拿到足够可信的岗位候选，请调整关键词或稍后重试",
+            "message": search_message,
         },
         jobs=deduplicated,
     )

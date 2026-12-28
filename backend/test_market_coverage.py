@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import json
 import unittest
 from unittest.mock import patch
+from fastapi.testclient import TestClient
 
 import career_loop
 import daily_market
@@ -75,6 +76,7 @@ class MarketCoverage(unittest.TestCase):
             req = main.JobSearchRequest(query="AI产品经理", city="上海", years_experience=3)
             result = asyncio.run(main.search_jobs(req))
         self.assertEqual(result.jobs, [])
+        self.assertEqual(result.query_analysis["status"], "sources_unavailable")
         self.assertEqual(result.query_analysis["index_experience_filtered"], 1)
         statuses = {p["provider"]: p["ok"] for p in result.query_analysis["providers"]}
         self.assertTrue(statuses.pop("daily_index"))
@@ -87,3 +89,39 @@ class MarketCoverage(unittest.TestCase):
             fetch.return_value.__enter__.return_value.read.return_value = json.dumps(dict(status="OK", data=data)).encode()
             result = main._jsearch_api_search("AI产品", "南京")
         self.assertEqual(result, [])
+
+    def test_search_transport_unavailable_and_index_preserved(self):
+        api = TestClient(main.app)
+        payload = dict(query='AI产品经理', city='上海', platforms='zhaopin', years_experience=2, refresh=True)
+        fresh = self.row(81, requirements='标签 1–3年；本科')
+        stale = self.row(82, checked_at=(self.now-timedelta(hours=49)).isoformat())
+        closed = self.row(83, status='closed')
+        with patch.object(main,'JSEARCH_API_KEY',''), patch.object(main,'_baidu_search_jobs',side_effect=TimeoutError), patch.object(main,'current_market',return_value=[stale,closed]):
+            r=api.post('/api/v1/jobs/search',json=payload)
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual(r.json()['query_analysis']['status'],'sources_unavailable')
+            self.assertIn('不能判断市场没有岗位',r.json()['query_analysis']['message'])
+            self.assertEqual(r.json()['jobs'],[])
+        with patch.object(main,'JSEARCH_API_KEY',''), patch.object(main,'_baidu_search_jobs',side_effect=TimeoutError), patch.object(main,'current_market',return_value=[fresh,stale,closed]):
+            r=api.post('/api/v1/jobs/search',json=payload)
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual([j['url'] for j in r.json()['jobs']],[fresh['url']])
+            self.assertTrue(any(not p['ok'] for p in r.json()['query_analysis']['providers']))
+            self.assertIn('部分公开来源暂不可用',r.json()['query_analysis']['message'])
+
+    def test_search_transport_partial_vs_successful_empty(self):
+        api=TestClient(main.app)
+        payload=dict(query='AI产品经理',city='上海',platforms='zhaopin,boss',refresh=True)
+        def partial(q,c,p,limit):
+            if p=='zhaopin': return []
+            raise TimeoutError
+        with patch.object(main,'current_market',return_value=[]), patch.object(main,'JSEARCH_API_KEY',''), patch.object(main,'_baidu_search_jobs',side_effect=partial):
+            d=api.post('/api/v1/jobs/search',json=payload)
+            self.assertEqual(d.status_code,200,d.text)
+            self.assertEqual(d.json()['query_analysis']['status'],'partial_no_qualified_candidates')
+            self.assertEqual(d.json()['jobs'],[])
+        with patch.object(main,'current_market',return_value=[]), patch.object(main,'JSEARCH_API_KEY',''), patch.object(main,'_baidu_search_jobs',return_value=[]):
+            d=api.post('/api/v1/jobs/search',json=payload)
+            self.assertEqual(d.status_code,200,d.text)
+            self.assertEqual(d.json()['query_analysis']['status'],'no_qualified_candidates')
+            self.assertEqual(d.json()['jobs'],[])

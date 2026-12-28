@@ -65,6 +65,48 @@ class HarnessTests(unittest.TestCase):
         with patch.object(main, "llm_chat_with_fallback", return_value=json.dumps({"steps":main.AGENTIC_TASK_PLANS[kind]})):
             return self.say(text)
 
+    def test_all_sources_unavailable_keeps_same_task_and_query_retryable(self):
+        self.plan("按我的背景推荐岗位并排序，想看1个岗位")
+        task_id = self.current()["id"]
+        unavailable = SimpleNamespace(jobs=[], query_analysis={"status": "sources_unavailable",
+            "providers": [{"provider": "daily_index", "ok": True}, {"provider": "zhaopin", "ok": False}]})
+        with patch.object(main, "search_jobs", return_value=unavailable) as search:
+            reply = self.say("确认开始")
+        failed=self.current()
+        self.assertEqual(failed["status"],"failed")
+        self.assertEqual(failed["failure"]["code"],"JOB_SOURCES_UNAVAILABLE")
+        self.assertEqual(failed["search_checkpoint"]["tried"],[])
+        self.assertIn("无法判断",reply.response)
+        with patch.object(main,"search_jobs",return_value=result(sample())) as search:
+            reply=self.say("重试")
+        self.assertEqual(self.current()["id"],task_id)
+        self.assertEqual(self.current()["status"],"completed")
+        self.assertEqual(search.call_args.args[0].city,"上海")
+        self.assertEqual(search.call_args.args[0].years_experience,3)
+        self.assertNotIn("来源暂不可用",reply.response)
+
+    def test_additional_source_failure_preserves_candidate_pool_and_scope(self):
+        self.plan("按我的背景推荐岗位并排序，想看2个岗位")
+        unavailable = SimpleNamespace(jobs=[], query_analysis={"status":"sources_unavailable"})
+        with patch.object(main,"llm_chat_with_fallback",return_value='{"action":"search","index":0}'), patch.object(
+            main,"search_jobs",side_effect=[result(sample()),unavailable]) as search:
+            reply=self.say("确认开始")
+        task=self.current()
+        self.assertEqual(task["status"],"completed")
+        self.assertEqual(task["outcome"],"partial")
+        self.assertTrue(task["outputs"]["search"]["source_incomplete"])
+        self.assertEqual(len(task["outputs"]["search"]["tried"]),1)
+        self.assertEqual(len(reply.search_results),1)
+        self.assertIn("部分查询来源未完整返回",reply.response)
+        self.assertEqual({c.args[0].city for c in search.call_args_list},{"上海"})
+
+    def test_partial_empty_never_claims_complete_market_search(self):
+        self.plan("按我的背景推荐岗位并排序，想看1个岗位")
+        partial = SimpleNamespace(jobs=[],query_analysis={"status":"partial_no_qualified_candidates"})
+        with patch.object(main,"llm_chat_with_fallback",return_value='{"action":"stop"}'), patch.object(main,"search_jobs",return_value=partial):
+            reply=self.say("确认开始")
+        self.assertEqual(self.current()["status"],"no_results")
+        self.assertIn("不能判断市场没有岗位",reply.response)
     def test_all_permutations_only_canonical_order_accepted(self):
         for kind, template in main.AGENTIC_TASK_PLANS.items():
             for ordered in itertools.permutations(template):
