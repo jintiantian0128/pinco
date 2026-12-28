@@ -41,6 +41,7 @@ const JobSearchPage: React.FC = () => {
   const [query, setQuery] = useState('')
   const [experienceIndex, setExperienceIndex] = useState(0)
   const requestNo = useRef(0)
+  const openingCoach = useRef(false)
   const [city, setCity] = useState('不限')
   const [platform, setPlatform] = useState<JobPlatform | 'all'>('all')
   const [results, setResults] = useState<JobSearchResult[]>([])
@@ -65,6 +66,18 @@ const JobSearchPage: React.FC = () => {
       if (dialog.confirm) Taro.navigateTo({ url: '/pages/career/index?job=' + encodeURIComponent(response.job.id) })
     } catch (error: any) {
       Taro.showToast({ title: error?.message || '保存失败', icon: 'none' })
+    }
+  }
+
+  const openJD = async () => {
+    if (openingCoach.current) return
+    openingCoach.current = true
+    try {
+      await Taro.navigateTo({url: '/pages/career/index?entry=manual-jd'})
+    } catch {
+      Taro.showToast({ title: '没能打开岗位辅导，请重试', icon: 'none' })
+    } finally {
+      openingCoach.current = false
     }
   }
 
@@ -212,6 +225,13 @@ const JobSearchPage: React.FC = () => {
             <View className={styles.searchButton} onClick={() => doSearch(query, error || notice ? submitted?.refresh : true)}>
               <Text>{error || notice ? '重新搜索' : '补查公开来源'}</Text>
             </View>
+            {!error && <View className={styles.alternatives}>
+              {platform !== 'all' && <View className={styles.hotTag} onClick={() => {
+                invalidate()
+                setPlatform('all')
+              }}><Text>保留条件，搜全部平台</Text></View>}
+              <View className={styles.hotTag} onClick={openJD}><Text>粘贴已有 JD，继续辅导</Text></View>
+            </View>}
           </View>
         )}
 

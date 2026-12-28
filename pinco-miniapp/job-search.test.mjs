@@ -182,3 +182,30 @@ test('a late failure does not replace the result for a newer filter selection', 
   assert.match(render().text, /AI产品经理（合成岗位）/)
   assert.doesNotMatch(render().text, /搜索失败/)
 })
+
+test('only an explicit choice expands an empty platform search, retaining city, years and keyword', async () => {
+  const {render, requests, navigations} = mount()
+  const first = submitSearch(render)
+  requests[0].resolve({ statusCode: 200, data: { jobs: [] } })
+  await first
+  assert.equal(requests.length, 1)
+  const next = resubmit(render, '保留条件，搜全部平台')
+  const {platforms, ...rest} = requests[0].data
+  assert.equal(platforms, 'boss')
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[1].data)), JSON.parse(JSON.stringify(rest)))
+  requests[1].resolve({ statusCode: 200, data: { jobs: [] } })
+  await next
+  assert.doesNotMatch(render().text, /搜全部平台/)
+  await render().click('粘贴已有 JD，继续辅导')
+  assert.deepEqual(navigations, ['/pages/career/index?entry=manual-jd'])
+  assert.equal(requests.length, 2)
+})
+
+test('network failure does not implicitly broaden the search or suggest an empty index', async () => {
+  const {render, requests} = mount()
+  const first = submitSearch(render)
+  requests[0].reject({errMsg: 'request:fail timeout'})
+  await first
+  assert.doesNotMatch(render().text, /搜全部平台|粘贴已有 JD/)
+  assert.match(render().text, /重新搜索/)
+})
