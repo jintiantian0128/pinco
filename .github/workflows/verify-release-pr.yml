@@ -50,7 +50,7 @@ jobs:
 
       - name: Run mini-app behavior and critical-flow checks
         working-directory: pinco-miniapp
-        run: npm run test:chat && node --test career-entry.test.mjs && node critical-flows.test.mjs
+        run: npm run test:chat && node --test career-entry.test.mjs article-catalog.test.mjs && node critical-flows.test.mjs
 
       - name: Verify unified admin workbench behavior
         run: node --test backend/test_admin_ops.mjs

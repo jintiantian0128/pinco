@@ -565,3 +565,7 @@
   color: #EC4899;
   font-weight: 600;
 }
+
+.categoryFilters{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0 16px;}
+.categoryFilter,.categorySelected{padding:10px 18px;border-radius:24px;background:#f1edf6;color:#63596d;font-size:22px;}
+.categorySelected{background:#ebe4ff;color:#6240c9;font-weight:600;}
