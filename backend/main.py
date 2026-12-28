@@ -2993,14 +2993,39 @@ def _profile_field_value(profile: Dict[str, Any], field: str, user: Optional[Dic
 
 
 def _strip_question_sentences(text: str) -> str:
-    pieces = re.split(r"(?<=[。！？?])", str(text or ""))
-    cleaned = [piece for piece in pieces if "？" not in piece and "?" not in piece]
-    text = "".join(cleaned)
-    # When the backend supplies the one canonical clarification, discard model
-    # generated A/B/C option blocks too; those are often a second question even
-    # when the model forgot to include question punctuation.
-    text = re.sub(r"(?im)^\s*[A-D][.、]\s*[^\n]*(?:\n|$)", "", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    # Treat a line break as a boundary too. Otherwise a question can swallow
+    # every preceding list item without a sentence-ending punctuation mark.
+    kept = []
+    removed_question = False
+    orphan_options = False
+    for line in str(text or "").splitlines():
+        if not line.strip():
+            kept.append("")
+            continue
+        if removed_question and re.match(
+            r"^\s*(?:[-*•]\s+)?(?:\*\*)?[A-D](?:\*\*|[.、．:：)）]|\s+)", line
+        ):
+            orphan_options = True
+            continue
+        if orphan_options and re.match(r"^\s*(?:你可以|只需|请|直接|你)?回(?:复)?(?:我)?(?:一个|个)?字母", line):
+            continue
+        removed_question = orphan_options = False
+        # Query parameters in a source link are not questions.
+        parts = re.split(r"(https?://[^\s，。！？]+)", line)
+        visible = ""
+        for i, part in enumerate(parts):
+            if i % 2:
+                visible += part
+                continue
+            for sentence in re.split(r"(?<=[。！？?])", part):
+                if "？" in sentence or "?" in sentence:
+                    removed_question = True
+                elif sentence.strip():
+                    visible += sentence
+                    removed_question = False
+        if visible.strip() and not re.fullmatch(r"[\s*#-]+", visible):
+            kept.append(visible.rstrip())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
 
 def _is_direct_answer_request(text: str) -> bool:
@@ -7777,6 +7802,8 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
 {seeker.INSTRUCTIONS}
 你需要在内部先判断用户意图、已知上下文和最合适的下一步，但不展示隐藏推理过程。
 已知信息必须直接使用，不要再问用户已经提供的工作年限、目标岗位、城市或简历内容。
+按手机阅读排版，直接回答本轮问题。每个列表项独占一行，标签和说明写在同一行。不要把功能介绍和上一轮的练习选项拼在一起。
+需要澄清时按下方规则填写字段，不在 response 里另列追问选项或要求回复字母。next_action 不复述正文中的建议，没有额外行动就留空。
 只有在以下真实节点成立时才可以询问是否记录进度：完成一版简历、完成模拟面试、用户在复盘一次真实面试、比较或决策 Offer。
 普通问答、仅提到“面试”或已经提示过的同一节点，progress_suggestion 必须为 null。
 只保存后续求职有用且用户明确说出的职业信息；不保存身份证、电话、住址、健康、家庭等敏感信息。
@@ -9148,8 +9175,8 @@ def _jsearch_api_search(query: str, city: Optional[str], limit: int = 10) -> Lis
         })
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode())
-        if data.get("status") != "OK" or not data.get("data"):
-            return []
+        if data.get("status") != "OK" or not isinstance(data.get("data"), list):
+            raise RuntimeError("job provider unavailable")
         return data["data"]
 
     try:
@@ -9230,8 +9257,7 @@ def _jsearch_api_search(query: str, city: Optional[str], limit: int = 10) -> Lis
             ))
         return jobs
     except Exception as e:
-        print(f"[Jobs] JSearch API failed: {e}")
-        return []
+        raise RuntimeError("job provider unavailable") from e
 
 def _baidu_search_jobs(query: str, city: Optional[str], platform_key: str, limit: int = 5) -> List[dict]:
     site_filter = PLATFORM_SITE_MAP[platform_key]["site"]
@@ -9361,7 +9387,18 @@ def import_market(rows: List[Dict[str, Any]], x_pinco_admin_token: Optional[str]
         history.update(market.history(history, cleaned, now))
         return {"received": len(rows), "added": len(history) - before, "history": len(history),
                 "eligible": sum(market.fresh(r, now) for r in market_admin.visible_index(history, now))}
-    return with_market(now, ingest, write=True)
+    # Correlate the collector and server without logging sources or credentials.
+    batch = hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf8")).hexdigest()[:16]
+    started = time.monotonic()
+    print(f"market_import start batch={batch} rows={len(rows)}", flush=True)
+    try:
+        receipt = with_market(now, ingest, write=True)
+    except Exception as exc:
+        print(f"market_import failure batch={batch} reason={type(exc).__name__}", flush=True)
+        raise
+    print(f"market_import commit batch={batch} seconds={time.monotonic()-started:.3f} "
+          f"added={receipt['added']} history={receipt['history']}", flush=True)
+    return receipt
 
 
 @app.get("/api/v1/admin/market")
@@ -9453,12 +9490,18 @@ async def search_jobs(request: JobSearchRequest):
         viewer = {**viewer, "career_profile": {**(viewer.get("career_profile") or {}),
                                                "years_confirmed": years is not None, "years_experience": years}}
     indexed = market.matching(rows, query, request.city, platforms, now)
+    before_years = len(indexed)
     if years is not None:
         indexed = [job for job in indexed if not experience.evaluate(job, years)[0]]
     jobs.extend(JobResult(**row) for row in indexed)
     provider_status.append({"provider": "daily_index", "count": len(indexed), "ok": True})
-    if JSEARCH_API_KEY and not request.platforms and (request.refresh or not indexed):
-        found = await asyncio.get_event_loop().run_in_executor(None, _jsearch_api_search, query, request.city, limit)
+    # Keep optional providers under the same budget as keyword discovery.
+    # A serial search can outlast the mini-program's six-second transport.
+    async def discover_jsearch():
+        try:
+            found = await asyncio.wait_for(asyncio.to_thread(_jsearch_api_search, query, request.city, limit), timeout=4)
+        except (asyncio.TimeoutError, RuntimeError, OSError):
+            return [], {"provider": "jsearch", "count": 0, "ok": False}
         for job in found:
             job.verified_source = bool(
                 job.url
@@ -9471,8 +9514,7 @@ async def search_jobs(request: JobSearchRequest):
             job.retrieved_at = now_iso()
             job.source_status = "provider_listing"
             job.verification_note = "岗位提供方返回的带来源候选；请打开原页面确认仍在招聘"
-        jobs.extend(job for job in found if job.verified_source)
-        provider_status.append({"provider": "jsearch", "count": len(found), "ok": True})
+        return [job for job in found if job.verified_source], {"provider": "jsearch", "count": len(found), "ok": True}
 
     # Indexed candidates never wait for a third-party search. Keyword fallback
     # is for discovery only and cannot restore an excluded listing.
@@ -9483,13 +9525,18 @@ async def search_jobs(request: JobSearchRequest):
             ), timeout=4)
             if platform_key in market.SITES:
                 raw = market.filtered_snippets(platform_key, raw, request.city, excluded_paths)
+            elif request.city:
+                raw = [r for r in raw if request.city in (r.get("title") or "") + " " + (r.get("snippet") or "")]
             converted = _jobs_from_search_results(query, request.city, PLATFORM_SITE_MAP[platform_key]["label"], raw)
             return converted, {"provider": platform_key, "count": len(converted), "ok": True}
         except Exception as error:
             return [], {"provider": platform_key, "count": 0, "ok": False, "error": type(error).__name__}
 
     if not indexed or request.refresh:
-        for candidates, status in await asyncio.gather(*(discover(key) for key in dict.fromkeys(platforms))):
+        searches = [discover(key) for key in dict.fromkeys(platforms)]
+        if JSEARCH_API_KEY and not request.platforms:
+            searches.insert(0, discover_jsearch())
+        for candidates, status in await asyncio.gather(*searches):
             jobs.extend(candidates)
             provider_status.append(status)
     if request.refresh and indexed:
@@ -9524,6 +9571,7 @@ async def search_jobs(request: JobSearchRequest):
             "status": "source_linked_candidates" if deduplicated else "no_qualified_candidates",
             "providers": provider_status,
             "index_ttl_hours": 48,
+            "index_experience_filtered": before_years - len(indexed),
             "refresh_attempted": request.refresh or not bool(indexed),
             "message": "仅展示含招聘主体、职位信号和来源链接的候选；仍需打开确认有效期" if deduplicated else "当前没有拿到足够可信的岗位候选，请调整关键词或稍后重试",
         },

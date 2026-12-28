@@ -372,6 +372,8 @@ export interface CareerNotice {
 }
 
 export interface MarketBriefing {
+  empty_reason?: 'no_role' | 'no_details' | 'no_match' | 'experience' | 'saved' | 'conflict' | null
+  filtered?: { experience: number; saved: number; conflict: number }
   stage?: string
   watch?: boolean
   notices?: CareerNotice[]
@@ -414,6 +416,7 @@ export interface JobSearchResponse {
   query_analysis?: {
     status?: string
     message?: string
+    index_experience_filtered?: number
     providers?: Array<{ provider: string; count: number; ok: boolean }>
   }
 }

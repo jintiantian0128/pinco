@@ -291,7 +291,7 @@ class MarketTests(unittest.TestCase):
         unknown = dict(self.job,status="unverified")
         with patch.object(daily_market, "discover", return_value=([],0)), \
                 patch.object(daily_market.refresh_jobs,"crawl",return_value=[self.job,blocked,unknown]), \
-                patch.object(daily_market, "publish", return_value={}) as publish, \
+                patch.object(daily_market, "deliver", return_value={}) as publish, \
                 patch.object(sys, "argv", ["daily_market.py","--publish"]):
             daily_market.run()
             self.assertEqual([r["status"] for r in publish.call_args.args[0]],["detail"])
