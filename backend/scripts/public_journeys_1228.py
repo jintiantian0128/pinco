@@ -6,7 +6,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from concurrent.futures import ThreadPoolExecutor
 
-EXPECTED = "93f8575be535642aa28b6e1dd6dd07f1bd2181ea"
+EXPECTED = "acaf820a4c8b5fd3d7b7946f646a9de779da1038"
 HOST = "https://flask-jk7n-277209-9-1430442234.sh.run.tcloudbase.com"
 def call(path, data=None, token=None, method=None):
     headers = {"Content-Type": "application/json"}
@@ -37,6 +37,8 @@ def journey(i):
         req=dict(user_id=uid,request_id='demo-'+uuid.uuid4().hex,scenario=scenario,messages=history[-16:])
         answer=call('/api/v1/chat',req,token)['response'].strip()
         assert answer
+        if stage in ['入职第一周','情绪支持']:
+            assert '哪一轮面试' not in answer and '为了给你更贴合的建议' not in answer, 'irrelevant clarification'
         history.append(dict(role='assistant',content=answer))
         emit(i,stage=stage,prompt=prompt,answer=answer)
     try:
