@@ -798,6 +798,16 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertNotIn('多大', main._strip_question_sentences('问主管：“你多大？”'))
         self.assertEqual(main._strip_question_sentences('给上级：“先做抽样？”\n你有哪些经历？'), '给上级：“先做抽样？”')
 
+    def test_support_preserves_quoted_feedback_not_new_questions(self):
+        msg = '同事说“这也算方案？”让我很难受。'
+        echo = '“这也算方案？”听起来很伤人。'
+        self.assertEqual(main._strip_question_sentences(echo + '你在哪家公司？', msg), echo)
+        self.assertEqual(main._strip_question_sentences(echo), '听起来很伤人。')
+        self.assertEqual(main._strip_question_sentences('“你几岁？”先谈工作。', '对方问“你几岁？”'), '先谈工作。')
+        self.assertTrue(main._is_direct_answer_request('请只要一条成稿，100字以内。'))
+        self.assertTrue(main._is_direct_answer_request('先陪我聊聊'))
+        self.assertFalse(main._is_direct_answer_request('想聊聊职业方向'))
+
     def test_question_filter_keeps_reference_links_and_real_comparisons(self):
         text = "A. 研发\nB. 产品\n来源：https://example.org/job?id=42&city=sh"
         self.assertEqual(main._strip_question_sentences(text), text)
