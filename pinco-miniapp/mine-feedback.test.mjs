@@ -179,3 +179,18 @@ test('actual MinePage anonymous draft never submits under restored identity',asy
  assert.equal(h.input().props.value,'')
  assert.equal(h.gets.at(-1).options.identityBoundUserId,'B')
 })
+
+
+function jobTransportFixture(cloudMode=true){
+  const calls=[],http=[],budgets=[],timers=[];let resolveCloud,rejectCloud;
+  const cloudPromise=new Promise((a,b)=>{resolveCloud=a;rejectCloud=b});const exports={}
+  const taro={request:async req=>{http.push(req);return {statusCode:200,data:{jobs:[]}}}}
+  const context={exports,require:id=>{assert.equal(id,'@tarojs/taro');return taro},console:{info(){},warn(){},error(){}},setTimeout:(fn,ms)=>{budgets.push(ms);timers.push(fn);return 1},clearTimeout(){},process:{env:{TARO_ENV:cloudMode?'weapp':'h5'}}}
+  if(cloudMode)context.wx={cloud:{callContainer:req=>{calls.push(req);return cloudPromise}}}
+  vm.runInNewContext(apiCode,context);return{api:exports.apiRequest,calls,http,budgets,timers,resolveCloud,rejectCloud}
+}
+const jobTransportPayload={query:'AI产品',city:'上海',years_experience:2,refresh:false}
+test('job search uses one bounded cloud request with adequate cold start budget',async()=>{const h=jobTransportFixture();const p=h.api('/api/v1/jobs/search','POST',jobTransportPayload);assert.equal(h.calls.length,1);assert.deepEqual(h.budgets,[25000]);h.resolveCloud({statusCode:200,data:{jobs:[]}});assert.equal((await p).jobs.length,0);assert.equal(h.http.length,0)})
+for(const result of ['network','503','deadline'])test('job search does not auto duplicate '+result+' request',async()=>{const h=jobTransportFixture();const p=h.api('/api/v1/jobs/search','POST',jobTransportPayload);const checked=assert.rejects(p);if(result==='network')h.rejectCloud(Error('network timeout'));else if(result==='deadline')h.timers[0]();else h.resolveCloud({statusCode:503,data:{detail:'暂不可用'}});await checked;if(result==='deadline'){h.resolveCloud({statusCode:200,data:{jobs:[]}});await Promise.resolve()}assert.equal(h.calls.length,1);assert.equal(h.http.length,0)})
+test('job search without cloud uses one ordinary bounded HTTP request',async()=>{const h=jobTransportFixture(false);await h.api('/api/v1/jobs/search','POST',jobTransportPayload);assert.equal(h.http.length,1);assert.equal(h.http[0].timeout,30000);assert.equal(h.calls.length,0);assert.equal(JSON.stringify(h.http[0].data),JSON.stringify(jobTransportPayload))})
+test('job search preserves exact criteria on explicit session expiration and one recovery',async()=>{const h=apiFixture('cloud','A');const p=await h.api('/api/v1/jobs/search','POST',{...jobTransportPayload,user_id:'A'},{identityBoundUserId:'A'});assert.equal(p.ok,true);assert.equal(h.calls.length,2);assert.equal(h.recoveries(),1);assert.equal(h.httpCalls.length,0);assert.equal(JSON.stringify(h.calls[0].data),JSON.stringify(h.calls[1].data))})

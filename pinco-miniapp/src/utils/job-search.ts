@@ -29,6 +29,8 @@ export function emptyBriefText(brief: MarketBriefing): string {
 }
 
 export function searchFeedback(analysis: JobSearchResponse['query_analysis'], hasResults: boolean) {
+  if (!hasResults && analysis?.status === 'sources_unavailable') return analysis.message || '公开岗位来源暂不可用，本次检索未完成，请稍后重试。'
+  if (!hasResults && analysis?.status === 'partial_no_qualified_candidates') return analysis.message || '部分来源暂不可用，本次未获得可核验候选，请稍后重试。'
   const sources = (analysis?.providers || []).filter(p => p.provider !== 'daily_index')
   const failed = sources.filter(p => !p.ok).length
   if (failed && failed === sources.length) {
