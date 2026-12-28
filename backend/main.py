@@ -28,6 +28,7 @@ from expert_knowledge import (
     build_expert_knowledge_context,
 )
 from community_seed import default_community_posts
+from articles import register_article_routes, ensure_article_seed
 from decimal import Decimal, ROUND_HALF_UP
 from copy import deepcopy
 import hashlib
@@ -2574,6 +2575,12 @@ def readiness_check():
         now = datetime.now(market.TZ)
         state_health["market_records"] = with_market(now, len)
         state_health["market_version"] = market_admin.SEED_VERSION
+    article_health = None
+    if state_health.get("online") and state_health.get("backend") == "mysql":
+        try:
+            article_health = ensure_article_seed(get_state_store())
+        except Exception:
+            article_health = {"online": False}
     return {
         "status": "online",
         "model": DEFAULT_MODEL,
@@ -2583,6 +2590,7 @@ def readiness_check():
         "provider": LLM_PROVIDER,
         "llm": probe_llm(),
         "state": state_health,
+        "articles": article_health,
         "check": "readiness",
     }
 
@@ -10937,6 +10945,8 @@ async def voice_upload(request: Request, type: str = "voice"):
         )
 
 # --- Frontend Static Files ---
+register_article_routes(app, get_state_store, require_admin_token)
+
 # Serve built Next.js static export; must be registered AFTER all API routes
 # so that API paths take priority.
 ONEPAGER_DIR = os.path.join(BACKEND_DIR, "public", "pinco-career-onepager")

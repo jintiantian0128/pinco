@@ -286,7 +286,9 @@ jobs:
                 && health.release_sha === process.env.EXPECTED_RELEASE_SHA
                 && health.llm?.online === true
                 && health.state?.durable === true
-                && health.state?.online === true;
+                && health.state?.online === true
+                && health.articles?.online === true
+                && Number.isInteger(health.articles?.published);
               process.exit(ready ? 0 : 1);
             '; then
               printf '%s\n' "$response"
@@ -311,6 +313,16 @@ jobs:
           python backend/scripts/smoke_public_agent.py "$PUBLIC_BASE_URL"
           echo "Public local OCR journey"
           python backend/scripts/smoke_public_image_ocr.py "$PUBLIC_BASE_URL"
+          echo "Public official academy catalog"
+          curl --fail --silent --show-error --max-time 45 "$PUBLIC_BASE_URL/api/v1/articles" | node -e '
+            const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            const articles = input.articles;
+            const keys = new Set(["id","category","title","subtitle","highlight","reads","content","sections"]);
+            if (!Array.isArray(articles) || new Set(articles.map(x=>x.id)).size !== articles.length ||
+              articles.some(x=>!x.id||!x.title||Object.keys(x).some(k=>!keys.has(k)))) process.exit(1);
+            process.stdout.write(JSON.stringify({published_articles: articles.length, new_batch_public: articles.filter(x=>x.id.endsWith("-20261228-deep")||x.id.endsWith("-20261228-quick")).length}) + "\n");
+          '
+
 
       - name: Check whether rollback is required
         id: rollback_check
@@ -330,7 +342,9 @@ jobs:
               && health.release_sha === process.env.EXPECTED_RELEASE_SHA
               && health.llm?.online === true
               && health.state?.durable === true
-              && health.state?.online === true;
+              && health.state?.online === true
+              && health.articles?.online === true
+              && Number.isInteger(health.articles?.published);
             process.exit(accepted ? 0 : 1);
           '; then
             echo "required=false" >> "$GITHUB_OUTPUT"

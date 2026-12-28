@@ -279,6 +279,7 @@ class MySQLStateStore(StateStore):
         self.table = self._validated_identifier(table, "MYSQL_STATE_TABLE")
         self.usage_table = self._validated_identifier(f"{self.table}_usage", "MYSQL_STATE_TABLE")
         self.chat_tasks_table = self._validated_identifier(f"{self.table}_chat_tasks", "MYSQL_STATE_TABLE")
+        self.articles_table = self._validated_identifier(f"{self.table}_articles", "MYSQL_STATE_TABLE")
         self.default_factory = default_factory
         self._ensure_schema()
 
@@ -362,6 +363,14 @@ class MySQLStateStore(StateStore):
                         created_at_epoch DOUBLE NOT NULL,
                         updated_at_epoch DOUBLE NOT NULL,
                         UNIQUE KEY user_request (user_id, request_id)
+                    ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+                    """
+                )
+                cursor.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS `{self.articles_table}` (
+                        catalog_id INT NOT NULL PRIMARY KEY,
+                        catalog_json LONGTEXT NOT NULL
                     ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
                     """
                 )

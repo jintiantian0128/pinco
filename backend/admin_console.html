@@ -46,6 +46,7 @@
       <nav class="tabs" aria-label="工作台栏目">
         <button class="tab active" data-tab="experts">专家审核</button>
         <button class="tab" data-tab="market">岗位管理</button>
+        <button class="tab" data-tab="articles">学社文章</button>
         <button class="tab" data-tab="reports">内容治理</button>
         <button class="tab" data-tab="notifications">预约通知</button>
         <button class="tab" data-tab="skills">职业技能与任务</button>
@@ -68,6 +69,12 @@
             <button class="btn ghost" id="jobsPrev">上一页</button><button class="btn ghost" id="jobsNext">下一页</button>
           </div></div>
           <div id="jobNote" role="status"></div><div id="jobsList" class="list"></div>
+        </div>
+        <div id="articles" class="hidden">
+          <p class="meta">官方精选文章，独立于用户投稿；先预览新增批次，已有同 ID 不覆盖。编辑及上下架使用当前 revision。</p>
+          <textarea id="articleImport" class="token" rows="7" placeholder="粘贴官方文章 JSON 数组（可从现有文章的编辑卡片参考格式）"></textarea>
+          <div class="actions"><button id="articlePreview" class="btn ghost">预览批次</button><button id="articlePublish" class="btn primary" disabled>确认导入</button></div>
+          <div id="articleNote" role="status"></div><div id="articleList" class="list"></div>
         </div>
         <div id="reports" class="list hidden"></div>
         <div id="notifications" class="list hidden"></div>
@@ -314,10 +321,40 @@
           }
         }catch(error){if(request===skillsRequest)root.replaceChildren(text('p',error.message,'notice bad'))}
       }
-      function selectTab(tab){if(tab==='skills')loadSkills();if(tab==='market')loadJobs();activeTab=tab;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));['experts','market','reports','notifications','skills','metrics','events','system'].forEach(id=>$(id).classList.toggle('hidden',id!==tab));$('panelTitle').textContent={experts:'专家审核',market:'岗位管理',reports:'内容治理',notifications:'预约通知',skills:'职业技能与任务',metrics:'PMF 数据',events:'用户行为',system:'系统与模型'}[tab]}
+      const articlePath='/api/v1/admin/articles';let articleRequest=0,articlePreviewText=null;
+      const articleNote=(value,bad=false)=>{const el=$('articleNote');el.textContent=value;el.className='notice '+(bad?'bad':'ok')};
+      const invalidateArticlePreview=()=>{articlePreviewText=null;$('articlePublish').disabled=true};
+      $('articleImport').oninput=invalidateArticlePreview;
+      async function loadArticles(){
+        const req=++articleRequest,root=$('articleList');root.replaceChildren(text('p','读取文章…','empty'));
+        try{const data=await api(articlePath);if(req!==articleRequest||!adminToken)return;root.replaceChildren(...data.articles.map(articleCard));if(!data.articles.length)root.append(text('p','尚未导入官方文章。','empty'))}catch(e){if(req===articleRequest&&adminToken)root.replaceChildren(text('p',e.message,'notice bad'))}
+      }
+      function articleCard(row){
+        const card=text('article','','card'),{revision,updated_at,...draft}=row;
+        card.append(text('h3',row.title),text('p',row.id+' · '+row.status+' · revision '+revision+' · '+updated_at,'meta'));
+        const details=text('div','','hidden'),box=text('textarea');box.rows=12;box.className='token';box.value=JSON.stringify(draft,null,2);
+        const editor=jobButton('编辑 / 状态','ghost',()=>details.classList.toggle('hidden'));
+        const save=jobButton('保存（含上下架）','primary',async()=>{
+          try{const article=JSON.parse(box.value);if(!confirm('确认保存 '+row.id+'，目标状态：'+article.status+'？'))return;save.disabled=true;await api(articlePath+'/'+encodeURIComponent(row.id),{method:'PUT',body:JSON.stringify({article,expected_revision:revision})});if(!adminToken)return;articleNote('保存成功');await loadArticles()}catch(e){if(adminToken)articleNote(e.message,true);save.disabled=false}
+        });details.append(box,text('p','status: draft / published / hidden。隐藏后不会由批量导入恢复。','meta'),save);card.append(editor,details);return card;
+      }
+      async function articleImport(preview){
+        const input=$('articleImport').value,token=adminToken;
+        try{const parsed=JSON.parse(input);const articles=Array.isArray(parsed)?parsed:parsed.articles;if(!Array.isArray(articles))throw new Error('请输入 JSON 文章数组');
+          if(!preview&&(articlePreviewText!==input||!confirm('确认按指定 status 导入 '+articles.length+' 篇？同 ID 不覆盖。')))return;
+          $('articlePreview').disabled=$('articlePublish').disabled=true;
+          const data=await api(articlePath+'/import',{method:'POST',body:JSON.stringify({articles,preview})});
+          if(!adminToken||token!==adminToken)return;
+          articleNote((preview?'预览（未写入）':'导入成功')+'：新增 '+data.created.length+'，无变化 '+data.unchanged.length);
+          if(preview&&$('articleImport').value===input){articlePreviewText=input}else invalidateArticlePreview();
+          if(!preview)await loadArticles();
+        }catch(e){if(token===adminToken){invalidateArticlePreview();articleNote(e.message,true)}}finally{if(token===adminToken){$('articlePreview').disabled=false;$('articlePublish').disabled=articlePreviewText!==$('articleImport').value}}
+      }
+      $('articlePreview').onclick=()=>articleImport(true);$('articlePublish').onclick=()=>articleImport(false);
+      function selectTab(tab){if(tab==='articles')loadArticles();if(tab==='skills')loadSkills();if(tab==='market')loadJobs();activeTab=tab;document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));['experts','market','articles','reports','notifications','skills','metrics','events','system'].forEach(id=>$(id).classList.toggle('hidden',id!==tab));$('panelTitle').textContent={experts:'专家审核',market:'岗位管理',articles:'学社官方文章',reports:'内容治理',notifications:'预约通知',skills:'职业技能与任务',metrics:'PMF 数据',events:'用户行为',system:'系统与模型'}[tab]}
       $('connect').onclick=async()=>{const username=$('username').value.trim();const password=$('password').value;if(!username||!password){setNotice('请输入管理员账号和密码。','bad');return}const button=$('connect');button.disabled=true;try{const response=await fetch(apiUrl('/api/v1/admin/login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password}),cache:'no-store'});let body={};try{body=await response.json()}catch{}if(!response.ok)throw new Error(typeof body.detail==='string'?body.detail:`登录失败 (${response.status})`);adminToken=body.access_token||'';$('password').value='';if(!adminToken)throw new Error('登录服务未返回有效会话');await load()}catch(error){adminToken='';$('password').value='';setNotice(error.message||'登录失败','bad')}finally{button.disabled=false}};
-      $('disconnect').onclick=()=>{adminToken='';++skillsRequest;$('skills').replaceChildren();++jobsRequest;$('jobsList').replaceChildren();jobNote('');selectTab('experts');snapshot={applications:[],reports:[],notifications:[],metrics:null,events:null,config:null,readiness:null,health:null};$('workspace').classList.add('hidden');$('disconnect').disabled=true;setNotice('已退出，登录会话已清除。','ok')};
-      $('refresh').onclick=()=>activeTab==='skills'?loadSkills():activeTab==='market'?loadJobs(jobsPage):load();document.querySelectorAll('.tab').forEach(x=>x.onclick=()=>selectTab(x.dataset.tab));['username','password'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter')$('connect').click()}));window.addEventListener('pagehide',()=>{adminToken=''});
+      $('disconnect').onclick=()=>{adminToken='';++articleRequest;invalidateArticlePreview();$('articleImport').value='';$('articlePreview').disabled=false;$('articleList').replaceChildren();articleNote('');++skillsRequest;$('skills').replaceChildren();++jobsRequest;$('jobsList').replaceChildren();jobNote('');selectTab('experts');snapshot={applications:[],reports:[],notifications:[],metrics:null,events:null,config:null,readiness:null,health:null};$('workspace').classList.add('hidden');$('disconnect').disabled=true;setNotice('已退出，登录会话已清除。','ok')};
+      $('refresh').onclick=()=>activeTab==='skills'?loadSkills():activeTab==='market'?loadJobs(jobsPage):activeTab==='articles'?loadArticles():load();document.querySelectorAll('.tab').forEach(x=>x.onclick=()=>selectTab(x.dataset.tab));['username','password'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter')$('connect').click()}));window.addEventListener('pagehide',()=>{adminToken=''});
     })();
   </script>
 </body>
