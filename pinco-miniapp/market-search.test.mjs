@@ -46,7 +46,7 @@ async function mount(t, page, {options = {}, search, apiRequest, setClipboardDat
       useLoad: fn => React.useEffect(() => {fn(options)}, []), usePullDownRefresh: noop, useDidShow: noop},
     '@/store/usePincoStore': {usePincoStore: usePincoStore || Object.assign(fn => fn(state), {getState:() => state})},
     '@/hooks/usePageAnalytics': {usePageAnalytics:noop}, '@/utils/job-search': helpers,
-    '@/services/pinco': {searchJobsByPlatform: search}, '@/services/api': {apiRequest},
+    '@/services/pinco': {searchJobsByPlatform: search}, '@/services/api': {apiRequest, getJobSearchErrorTrace: () => undefined},
   }).default
   await act(async () => root.render(el(Page)))
   return {calls, container, text: () => container.textContent,

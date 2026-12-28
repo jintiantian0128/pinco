@@ -239,3 +239,8 @@ test('deep match starts its task before navigation promise resolves and prevents
  await render().click('开始经历匹配与投递建议');assert.equal(matches.length,1)
  resolveSwitch();await pending
 })
+
+
+test('search error shows only server-generated reference and clears it on retry',async()=>{
+ const {render,requests}=mount();const first=submitSearch(render);const tid='0123456789abcdef0123456789abcdef';requests[0].resolve({statusCode:500,header:{'x-pinco-search-trace':tid},data:{detail:'SYNTHETIC_PRIVATE_UI_TEXT'}});await first;assert.match(render().text,new RegExp('错误参考码：'+tid));assert.doesNotMatch(render().text,/SYNTHETIC_PRIVATE_UI_TEXT/);const retry=resubmit(render,'重新搜索');assert.doesNotMatch(render().text,/错误参考码/);requests[1].reject({errMsg:'request:fail timeout'});await retry;assert.match(render().text,/请求超时/);assert.doesNotMatch(render().text,/错误参考码/)
+})

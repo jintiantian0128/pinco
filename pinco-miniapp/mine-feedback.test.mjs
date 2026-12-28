@@ -181,13 +181,13 @@ test('actual MinePage anonymous draft never submits under restored identity',asy
 })
 
 
-function jobTransportFixture(cloudMode=true){
-  const calls=[],http=[],budgets=[],timers=[];let resolveCloud,rejectCloud;
+function jobTransportFixture(cloudMode=true,httpResult={statusCode:200,data:{jobs:[]}}){
+  const calls=[],http=[],budgets=[],timers=[],logs=[];let resolveCloud,rejectCloud;
   const cloudPromise=new Promise((a,b)=>{resolveCloud=a;rejectCloud=b});const exports={}
-  const taro={request:async req=>{http.push(req);return {statusCode:200,data:{jobs:[]}}}}
-  const context={exports,require:id=>{assert.equal(id,'@tarojs/taro');return taro},console:{info(){},warn(){},error(){}},setTimeout:(fn,ms)=>{budgets.push(ms);timers.push(fn);return 1},clearTimeout(){},process:{env:{TARO_ENV:cloudMode?'weapp':'h5'}}}
+  const taro={request:async req=>{http.push(req);if(httpResult instanceof Error)throw httpResult;return httpResult}}
+  const context={exports,require:id=>{assert.equal(id,'@tarojs/taro');return taro},console:{info:(...x)=>logs.push(x),warn:(...x)=>logs.push(x),error:(...x)=>logs.push(x)},setTimeout:(fn,ms)=>{budgets.push(ms);timers.push(fn);return 1},clearTimeout(){},process:{env:{TARO_ENV:cloudMode?'weapp':'h5'}}}
   if(cloudMode)context.wx={cloud:{callContainer:req=>{calls.push(req);return cloudPromise}}}
-  vm.runInNewContext(apiCode,context);return{api:exports.apiRequest,calls,http,budgets,timers,resolveCloud,rejectCloud}
+  vm.runInNewContext(apiCode,context);return{api:exports.apiRequest,trace:exports.getJobSearchErrorTrace,logs,calls,http,budgets,timers,resolveCloud,rejectCloud}
 }
 const jobTransportPayload={query:'AI产品',city:'上海',years_experience:2,refresh:false}
 test('job search uses one bounded cloud request with adequate cold start budget',async()=>{const h=jobTransportFixture();const p=h.api('/api/v1/jobs/search','POST',jobTransportPayload);assert.equal(h.calls.length,1);assert.deepEqual(h.budgets,[25000]);h.resolveCloud({statusCode:200,data:{jobs:[]}});assert.equal((await p).jobs.length,0);assert.equal(h.http.length,0)})
@@ -241,4 +241,25 @@ test('actual Mine failed recheck remains uncertain and disabled until actual suc
 })
 test('actual Mine newer same-user StrictMode GET and successful write cannot be overwritten by old effect GET',async t=>{
   const h=await supportFixture(t,{strict:true});assert.equal(h.gets.length,2);await h.settle(h.gets[1],remoteSupport);await h.click(h.switches()[1]);await h.settle(h.posts[0],{...remoteSupport,memory_consent:false});assert.equal(h.switches()[1].dataset.checked,'false');await h.settle(h.gets[0],{mode:'listen',follow_up_enabled:true,memory_consent:true});assert.equal(h.switches()[0].dataset.checked,'false');assert.equal(h.switches()[1].dataset.checked,'false');assert.match(h.modes()[3].className,/optionChipActive/)
+})
+
+
+const traceHex='0123456789abcdef0123456789abcdef'
+const privateResponseSentinel='SYNTHETIC_PRIVATE_ERROR_INPUT'
+for(const cloud of [true,false])test(`job search ${cloud?'cloud':'http'} error log uses only validated response metadata`,async()=>{
+  const response={statusCode:422,data:{detail:[{msg:privateResponseSentinel,input:privateResponseSentinel}]},header:{'X-PINCO-Search-Trace':traceHex,'X-Private':privateResponseSentinel},irrelevant:privateResponseSentinel}
+  const h=jobTransportFixture(cloud,response);const p=h.api('/api/v1/jobs/search','POST',{...jobTransportPayload,query:privateResponseSentinel,user_id:privateResponseSentinel})
+  const check=assert.rejects(p,error=>error.statusCode===422&&h.trace(error)===traceHex);if(cloud)h.resolveCloud(response);await check
+  const logs=JSON.stringify(h.logs);assert.doesNotMatch(logs,new RegExp(privateResponseSentinel));assert.doesNotMatch(logs,/https?:|X-Private|X-PINCO-Search-Trace|user_id|query|callContainer failed|request failed/);assert.equal(h.logs.filter(x=>x[0]==='[JobSearch] response').length,1)
+  const meta=h.logs.find(x=>x[0]==='[JobSearch] response')[1];assert.deepEqual(JSON.parse(JSON.stringify(meta)),{transport:cloud?'cloud':'http',status:422,trace_id:traceHex})
+})
+test('job search missing or malformed server trace never becomes an error reference',async()=>{
+  for(const header of [{},{'X-Pinco-Search-Trace':privateResponseSentinel},{'X-Pinco-Search-Trace':traceHex+'\n'},{'x-pinco-search-trace':traceHex,'X-PINCO-SEARCH-TRACE':'f'.repeat(32)}]){
+    const h=jobTransportFixture(true);const p=h.api('/api/v1/jobs/search','POST',jobTransportPayload);const check=assert.rejects(p,error=>error.statusCode===503&&h.trace(error)===undefined);h.resolveCloud({statusCode:503,header,data:{detail:privateResponseSentinel}});await check;assert.doesNotMatch(JSON.stringify(h.logs),new RegExp(privateResponseSentinel));assert.equal(h.logs.find(x=>x[0]==='[JobSearch] response')[1].trace_id,undefined)
+  }
+})
+test('job search transport failure never logs error text or fabricates trace',async()=>{
+ for(const cloud of [true,false]) {
+   const failure=Error('timeout '+privateResponseSentinel);const h=jobTransportFixture(cloud,failure);const p=h.api('/api/v1/jobs/search','POST',jobTransportPayload);const check=assert.rejects(p,error=>h.trace(error)===undefined);if(cloud)h.rejectCloud(failure);await check;assert.doesNotMatch(JSON.stringify(h.logs),new RegExp(privateResponseSentinel));assert.equal(h.logs.some(x=>x[0]==='[JobSearch] transport_failure'),true);assert.equal(h.logs.some(x=>x[1]?.trace_id),false)
+ }
 })
