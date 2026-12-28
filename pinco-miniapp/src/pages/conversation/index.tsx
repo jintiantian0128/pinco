@@ -330,6 +330,11 @@ const ConversationPage: React.FC = () => {
   }, [userProfile?.user_id])
   const progressOpening = useRef(false)
   useDidShow(() => {
+    // Keep the tapped node mounted until WeChat finishes inspecting the outgoing page.
+    if (progressOpening.current) {
+      setToolsOpen(false)
+      setNoticesOpen(false)
+    }
     progressOpening.current = false
     void loadBrief()
   })
@@ -339,9 +344,7 @@ const ConversationPage: React.FC = () => {
     progressOpening.current = true
     try {
       await Taro.navigateTo({ url: '/pages/career/index' + (id ? '?job=' + encodeURIComponent(id) : '') })
-      // Keep the lock until the conversation tab is visible again.
-      setToolsOpen(false)
-      setNoticesOpen(false)
+      // The conversation tab closes its panels on return.
     } catch {
       progressOpening.current = false
       Taro.showToast({ title: '没能打开求职进展，请重试', icon: 'none' })
