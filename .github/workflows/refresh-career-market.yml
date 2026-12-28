@@ -3,6 +3,10 @@ on:
   schedule:
     - cron: '17 0 * * *'
   workflow_dispatch:
+  # Exercise changes to this publisher on main using the same serialized job.
+  push:
+    branches: [main]
+    paths: ['.github/workflows/refresh-career-market.yml']
 permissions:
   contents: read
   id-token: write
@@ -28,4 +32,31 @@ jobs:
       - name: Discover, validate and import
         env:
           PINCO_MARKET_IMPORT_TOKEN: ${{ secrets.PINCO_MARKET_IMPORT_TOKEN }}
-        run: python daily_market.py --publish
+        shell: bash
+        run: |
+          set -eo pipefail
+          python -u daily_market.py --publish 2>&1 | tee "$RUNNER_TEMP/market-import.log"
+      - name: Summarize discovery and verified production receipt
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          from pathlib import Path
+          log = Path(os.environ['RUNNER_TEMP']) / 'market-import.log'
+          counts = {}
+          for line in log.read_text().splitlines() if log.is_file() else []:
+              try:
+                  row = json.loads(line)
+              except ValueError:
+                  continue
+              if isinstance(row, dict):
+                  counts.update({k: v for k, v in row.items() if type(v) is int and v >= 0})
+          print('### Production listing refresh')
+          print('|Measurement|Count|\n|---|---:|')
+          for key in ('direct_links', 'discovery_errors', 'verified_records', 'fresh_details',
+                      'acknowledged_attempt', 'received', 'added', 'eligible', 'history'):
+              print('|', key, '|', counts.get(key, 'unconfirmed'), '|')
+          if 'received' not in counts:
+              print('\nNo validated receipt. Check the batch before retrying.')
+          PY
