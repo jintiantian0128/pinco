@@ -333,3 +333,18 @@ for (const fail of [false, true]) {
     assert.equal(writes.at(-1).data.jd_text,'乙的草稿')
   })
 }
+
+test('manual JD link waits for the workspace, opens coaching once and does not save a job', async t => {
+  const req = []
+  const page = await mount(t, 'career', {options:{entry:'manual-jd'}, apiRequest: async (path, method) => {
+    req.push(method || 'GET')
+    if (path.includes('briefing')) return {roles:[], cities:'', sample_size:0,
+      candidates:[], examples:[], signals:[], progress:{}, empty_reason:'no_details'}
+    return {career_profile:{target_roles:[], cities:[], strengths:[]}, evidence:[], jobs:[], agent_tasks:[],
+      interview_sessions:[], resume_analyses:[], capability_radar:{dimensions:[]}}
+  }})
+  assert.equal(page.container.querySelector('section').dataset.to, 'coaching')
+  assert.ok(req.every(m => m === 'GET'))
+  await page.click('设置方向、城市和经验 →')
+  assert.equal(page.container.querySelector('section').dataset.to, 'profile')
+})

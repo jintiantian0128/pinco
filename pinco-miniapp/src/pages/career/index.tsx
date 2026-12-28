@@ -94,7 +94,17 @@ const CareerPage: React.FC = () => {
     setAnchor('')
     Taro.nextTick(() => setAnchor(to))
   }
-  useLoad(opts => { if (opts?.job) setSelectedJob(decodeURIComponent(opts.job)) })
+  const [manualJD, setManualJD] = useState(false)
+  useLoad(opts => {
+    if (opts?.job) setSelectedJob(decodeURIComponent(opts.job))
+    else if (opts?.entry === 'manual-jd') setManualJD(true)
+  })
+  useEffect(() => {
+    if (manualJD && (workspace !== emptyWorkspace || workspaceError)) {
+      jump('coaching')
+      setManualJD(false)
+    }
+  }, [manualJD, workspace, workspaceError])
   const refreshBrief = async () => {
     const n = ++requestNo.current
     if (!userId) return

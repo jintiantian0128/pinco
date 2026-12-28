@@ -255,3 +255,11 @@
 .fit { padding: 18rpx; margin: 14rpx 0; border-radius: 14rpx; background: #f6f4ff; color: #403263; font-size: 24rpx; line-height: 1.6; }
 .fit text { display: block; margin-bottom: 6rpx; }
 .warning { color: #9a4413; font-weight: 600; }
+
+.alternatives {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 16rpx;
+  margin-top: 24rpx;
+}
