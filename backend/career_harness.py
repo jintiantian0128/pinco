@@ -101,6 +101,10 @@ class BudgetExceeded(Exception):
     pass
 
 
+class JobSourcesUnavailable(RuntimeError):
+    """A search could not establish completeness; preserve the same task."""
+
+
 class Run:
     """One execution window. Retries open a new window subject to the step retry cap."""
     def __init__(self, task, skills, generate, clean):
@@ -182,6 +186,20 @@ class Run:
             started = time.monotonic()
             # City and experience are bound by the caller and never selected by the model.
             response = await asyncio.wait_for(fetch(query), timeout=self.timeout())
+            analysis = response.query_analysis or {}
+            provider_rows = [p for p in analysis.get("providers", []) if p.get("provider") != "daily_index"]
+            if analysis.get("status") == "sources_unavailable":
+                # Failed queries are not counted as completed searches; retain the
+                # same criteria for retry and any previously validated candidates.
+                progress["provider_status"] = analysis
+                if pool:
+                    progress["source_incomplete"] = True
+                persist()
+                if not pool:
+                    raise JobSourcesUnavailable()
+                break
+            if analysis.get("status") == "partial_no_qualified_candidates" or any(not p.get("ok") for p in provider_rows):
+                progress["source_incomplete"] = True
             jobs = [item.model_dump() for item in response.jobs]
             valid = validate(jobs, inputs["city"])
             rejected += len(jobs)-len(valid)
