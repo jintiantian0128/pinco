@@ -832,6 +832,35 @@ class ConversationAgentTests(unittest.TestCase):
             self.assertNotIn("current_status", result["conversation_profile"]["fields"])
             self.assertEqual(result["conversation_profile"]["confirmed_facts"], [])
 
+    def test_onboarding_drops_stale_interview_round_and_can_switch_back(self):
+        profile = main.default_conversation_profile()
+        profile["need_type"] = "interview_prep"
+        profile["fields"]["target_role"] = {"value": "AI产品经理", "status": "confirmed"}
+        profile["pending_field"] = "interview_round"
+        profile["open_questions"] = [{"field": "interview_round"}]
+        stale = {"need_type": "interview_prep", "ask_field": "interview_round"}
+        for message in ("假设我入职了一家做智能客服的公司，周五前该交什么？",
+                        "接着这个入职情境，开会被否定了，先陪我聊聊。"):
+            profile, question = main.apply_conversation_profile_update(profile, stale, message)
+            self.assertIsNone(question)
+            self.assertEqual(profile["need_type"], "workplace_support")
+            self.assertIsNone(profile["pending_field"])
+            self.assertEqual(profile["open_questions"], [])
+            self.assertEqual(profile["clarification_turns"], 0)
+        profile, question = main.apply_conversation_profile_update(
+            profile, stale, "准备面试，面试官问入职后第一周计划"
+        )
+        self.assertEqual(question, main.CLARIFICATION_QUESTIONS["interview_round"])
+
+    def test_support_does_not_start_generic_intake_on_followup(self):
+        profile = main.default_conversation_profile()
+        profile["need_type"] = "workplace_support"
+        profile, question = main.apply_conversation_profile_update(
+            profile, {"ask_field": "city"}, "我还是很难过"
+        )
+        self.assertIsNone(question)
+        self.assertEqual(profile["asked_fields"], [])
+
     def test_chat_persists_profile_update_and_backend_question_policy(self):
         with tempfile.TemporaryDirectory() as directory:
             store = JsonFileStateStore(os.path.join(directory, "state.json"), main.default_beta_state)
