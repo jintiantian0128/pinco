@@ -1,0 +1,39 @@
+name: Package Pinco public demonstrations
+on:
+  push:
+    branches: ['codex/pinco-public-demo-kit-1228']
+    paths: ['demo-kit/**','.github/workflows/build-pinco-demo-kit.yml']
+permissions:
+  contents: read
+jobs:
+  kit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: demo-kit
+      - name: Prepare typography and video encoder
+        working-directory: demo-kit
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y fonts-noto-cjk ffmpeg
+          npm install --no-save --ignore-scripts --no-fund --no-audit playwright-core@1.56.1
+          which google-chrome
+      - name: Render cards and verify both videos and full conversation text
+        working-directory: demo-kit
+        run: |
+          set -eu
+          export CHROME=$(which google-chrome)
+          mkdir out
+          node render.cjs
+      - name: Save two videos, illustrated posts and conversation replay
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pinco-20261228
+          path: demo-kit/out/*
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 1

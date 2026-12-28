@@ -30,7 +30,7 @@ for i in range(2):
             s+=f'<div class="ask"><span class="who">求职者</span>{fmt(x["prompt"])}</div><div class="reply"><span class="who">Pinco</span>{fmt(x["answer"])}</div>'
         s+='</section>'
     s+='<div class="next"><a href="#top">回到顶部 ↑</a><label for="t'+str(1-i)+'">'+['看两年经验转型 →','看零经验求职 →'][i]+'</label></div></article>'
-s+='''<footer>以上为 Pinco 线上服务的实际输入和回答，使用虚构人物，按对话顺序重新排版。岗位从筛选结果中手动选取，演示账户已清理，未向企业投递。AI 的判断仅供参考，练习方案需与真实工作成果分开。使用工单做练习时请使用模拟样本或获得授权并脱敏的数据。</footer></main>
+s+='''<footer>以上为 Pinco 线上服务的实际输入和回答，使用虚构人物，按对话顺序重新排版。入职与倾诉两轮采用同一人物、同样提问在修复后的复测记录，前面保留首次完整实测中的求职问答。岗位从筛选结果中手动选取，演示账户已清理，未向企业投递。AI 的判断仅供参考，练习方案需与真实工作成果分开。使用工单做练习时请使用模拟样本或获得授权并脱敏的数据。</footer></main>
 <script>for(const el of document.querySelectorAll('input'))el.addEventListener('change',()=>{window.scrollTo(0,0)})</script></body></html>'''
 assert not any(x in s for x in ('device_id','session_token','哪一轮面试','PINCO_REPLAY'))
 (out/'Pinco-完整对话演示.html').write_text(s)
