@@ -1,13 +1,29 @@
-import React, { useMemo, useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
 import { Text, Textarea, View } from '@tarojs/components'
-import Taro, { useShareAppMessage } from '@tarojs/taro'
+import Taro, { useDidShow, useShareAppMessage } from '@tarojs/taro'
 import styles from './index.module.scss'
 import { usePageAnalytics } from '@/hooks/usePageAnalytics'
-import { gardenArticles } from '@/data/articles'
+import { loadArticleCatalog, offlineArticles } from '@/services/articles'
 
 const HubPage: React.FC = () => {
   usePageAnalytics('hub')
   const [searchQuery, setSearchQuery] = useState('')
+  const [catalog, setCatalog] = useState(offlineArticles)
+  const [offline, setOffline] = useState(true)
+  const [loading, setLoading] = useState(true)
+  const [category, setCategory] = useState('')
+  const request = useRef(0)
+  const refreshCatalog = async () => {
+    const n = ++request.current
+    setLoading(true)
+    const result = await loadArticleCatalog()
+    if(n !== request.current) return
+    setCatalog(result.articles)
+    setCategory(previous => previous && !result.articles.some(article => article.category === previous) ? '' : previous)
+    setOffline(result.offline)
+    setLoading(false)
+  }
+  useDidShow(() => { void refreshCatalog() })
 
   useShareAppMessage(() => ({
     title: 'Pinco学姐精选：AI 求职与职业成长干货',
@@ -16,14 +32,16 @@ const HubPage: React.FC = () => {
 
   const articles = useMemo(() => {
     const query = searchQuery.trim().toLowerCase()
-    if (!query) return gardenArticles
-    return gardenArticles.filter((article) =>
+    const selected = category ? catalog.filter(article => article.category === category) : catalog
+    if (!query) return selected
+    return selected.filter((article) =>
       [article.title, article.subtitle, article.category, article.content?.join(' ') || '', ...(article.sections || []).flatMap((section) => [section.heading, section.body, ...(section.bullets || []), section.practice || ''])]
         .join(' ')
         .toLowerCase()
         .includes(query)
     )
-  }, [searchQuery])
+  }, [searchQuery, category, catalog])
+  const categories = useMemo(() => Array.from(new Set(catalog.map(item => item.category))), [catalog])
 
   const getArticleIcon = (category: string) => {
     if (/AI|人工智能|大模型/.test(category)) return '🤖'
@@ -41,7 +59,7 @@ const HubPage: React.FC = () => {
       <View className={styles.header}>
         <View>
           <Text className={styles.title}>学社</Text>
-          <Text className={styles.desc}>Pinco学姐精选干货 · {gardenArticles.length} 篇</Text>
+          <Text className={styles.desc}>Pinco学姐精选干货 · {catalog.length} 篇{offline ? ' · 离线旧版内容' : ''}</Text>
         </View>
       </View>
 
@@ -63,6 +81,15 @@ const HubPage: React.FC = () => {
         )}
       </View>
 
+      {loading && <Text className={styles.desc}>正在读取学社…</Text>}
+      {offline && !loading && <View onClick={refreshCatalog}><Text className={styles.desc}>网络不可用，轻触重试</Text></View>}
+      <View className={styles.categoryFilters}>
+        {['', ...categories].map(value => (
+          <View key={value || 'all'} className={value === category ? styles.categorySelected : styles.categoryFilter} onClick={() => setCategory(value)}>
+            <Text>{value || '全部'}</Text>
+          </View>
+        ))}
+      </View>
       <Text className={styles.sectionTitle}>精选干货</Text>
       {articles.length > 0 ? articles.map((article) => (
         <View
@@ -85,7 +112,7 @@ const HubPage: React.FC = () => {
         </View>
       )) : (
         <View className={styles.emptyState}>
-          <Text>没有找到相关文章，试试其他关键词。</Text>
+          <Text>{loading ? "正在读取学社…" : offline ? "离线内容中没有找到相关文章，联网后重试。" : "没有找到相关文章，试试其他关键词。"}</Text>
         </View>
       )}
     </View>
