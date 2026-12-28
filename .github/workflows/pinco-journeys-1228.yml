@@ -1,0 +1,20 @@
+name: Pinco public journey acceptance
+on:
+  push:
+    branches: ['codex/pinco-journeys-1228']
+    paths: ['backend/scripts/public_journeys_1228.py', '.github/workflows/pinco-journeys-1228.yml']
+permissions:
+  contents: read
+concurrency:
+  group: pinco-journey-acceptance
+  cancel-in-progress: false
+jobs:
+  synthetic-profiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test only synthetic profiles on the verified public release
+        run: python3 -u backend/scripts/public_journeys_1228.py
