@@ -327,6 +327,62 @@ class ConversationAgentTests(unittest.TestCase):
             "帮我找上海的AI产品经理岗位",
         )
 
+    def test_explicit_city_choices_preserve_order_and_distinguish_other_context(self):
+        cases=[
+            ("上海或北京均可","上海、北京"),
+            ("北京和上海、北京都可以","北京、上海"),
+            ("上海与杭州以及北京","上海、杭州、北京"),
+            ("上海，北京","上海、北京"),
+            ("上海或远程","上海、远程"),
+            ("总部在北京，培训在杭州，工作地点上海","上海"),
+            ("之前说上海，现在按杭州","杭州"),
+            ("不要上海，北京或杭州","北京、杭州"),
+            ("城市不限","不限"),("全国","不限"),("都可以","不限"),
+            ("不要全国，只看上海","上海"),
+            ("不支持远程",None),("总部在北京",None),("全国培训",None),
+            ("上海或北京，经验不限","上海、北京"),
+            ("上海、北京均不考虑",None),("上海和北京均不考虑",None),
+            ("上海或北京都不行",None),("上海之外的城市都可以",None),
+            ("上海以外的城市都可以",None),("面试方式都可以",None),
+        ]
+        for text,expected in cases:
+            with self.subTest(text=text): self.assertEqual(main._job_city_choice(text)[0],expected)
+        self.assertIn("远程",main._job_city_choice("不支持远程")[1])
+
+    def test_denied_city_does_not_refill_from_remembered_selection(self):
+        user={"active_agent_task":{"type":"job_search","role":"AI产品经理","city":"上海","years":""},
+              "career_profile":{"target_roles":["AI产品经理"],"cities":["上海"]}}
+        task=main.resolve_job_search_task(user,"不要上海",None)
+        self.assertEqual(task["city"],"")
+        self.assertTrue(task["city_needs_confirmation"])
+        self.assertIn("工作城市或‘不限’",task["missing"])
+        continued=main.resolve_job_search_task({**user,"active_agent_task":task},"上海、北京",None)
+        self.assertEqual(continued["city"],"上海、北京")
+        self.assertFalse(continued["city_needs_confirmation"])
+
+    def test_natural_multicity_ordinary_chat_filters_real_source_places(self):
+        for text,expected,cities in [
+            ("推荐适合我的AI产品岗位，上海或北京均可","上海、北京",{"上海","北京"}),
+            ("帮我找AI产品经理岗位，上海或远程均可",None,{"上海","居家办公"}),
+        ]:
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                store=JsonFileStateStore(os.path.join(directory,"state.json"),main.default_beta_state)
+                state=main.default_beta_state()
+                user=main.ensure_user(state,"synthetic-city","合成用户","weapp")
+                uid=user["profile"]["user_id"]
+                user["conversation_profile"]={**main.default_conversation_profile(),"user_declined_to_answer":["city"]}
+                store.save(state)
+                jobs=[main.JobResult(title="AI产品经理",company="合成公司",location=city,summary="来源摘要",
+                        url=f"https://example.com/job/{i}",source="测试",verified_source=True)
+                      for i,city in enumerate(("上海","北京","杭州","居家办公"))]
+                payload=json.dumps({"response":"以下为候选岗位","intent":"job_search","next_action":"选择岗位",
+                     "memory_updates":[],"used_memory_keys":[],"profile_update":{},"progress_suggestion":None})
+                with patch.object(main,"_state_store",store),patch.object(main,"llm_chat_with_fallback",return_value=payload), \
+                     patch.object(main,"search_jobs",return_value=SimpleNamespace(jobs=jobs,query_analysis={})) as search:
+                    reply=asyncio.run(main.chat(main.ChatRequest(user_id=uid,messages=[main.Message(id="multicity",role="user",content=text)])))
+                self.assertEqual(search.call_args.args[0].city,expected)
+                self.assertEqual({j["location"] for j in reply.search_results},cities)
+
     def test_search_city_correction_prefers_the_latest_explicit_city(self):
         task = main.resolve_job_search_task(
             {"active_agent_task": {"type": "job_search", "role": "AI产品经理", "city": "上海", "years": ""}},

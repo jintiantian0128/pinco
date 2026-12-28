@@ -1330,6 +1330,57 @@ JOB_SEARCH_ROLE_PATTERNS = (
 JOB_SEARCH_CITIES = ("上海", "北京", "深圳", "杭州", "广州", "成都", "南京", "武汉", "苏州", "西安", "重庆", "天津", "厦门", "长沙", "远程", "不限")
 
 
+_JOB_CITY_TOKEN = '(?:' + '|'.join(re.escape(city) for city in JOB_SEARCH_CITIES if city != '不限') + ')市?'
+_JOB_CITY_CHAIN = re.compile(_JOB_CITY_TOKEN + r'(?:(?:或者|或|和|与|以及|、|，|,|/)'+_JOB_CITY_TOKEN+r')*')
+_JOB_CITY_NEGATIVE = re.compile(r'(?:不要|不考虑|排除|不看|不找|不去|不是|不接受|不选|不支持|不可|非)(?:在)?('+_JOB_CITY_TOKEN+r'(?:(?:或者|或|和|与|以及|、|/)'+_JOB_CITY_TOKEN+r')*)')
+_JOB_CITY_CORRECTION = re.compile(r'现在(?:改)?按|现在(?:只)?看|现在(?:想)?去|改成|改按|改为|改到|换成|更正(?:为|成)?|调整为')
+_JOB_CITY_NOISE = r'总部|培训|面试地点|注册地|出差|老家|出生地|之前在|以前在|曾经在|目前在'
+
+
+def _job_city_values(value):
+    return list(dict.fromkeys(m.group().removesuffix('市') for m in re.finditer(_JOB_CITY_TOKEN, value)))
+
+
+def _job_city_choice(text):
+    text = re.sub(r'\s+', '', text or '').lower()
+    cuts = list(_JOB_CITY_CORRECTION.finditer(text))
+    if cuts:
+        tail = text[cuts[-1].end():]
+        if _JOB_CITY_CHAIN.search(tail) or any(word in tail for word in ('不限', '全国', '都可以', '无所谓城市')):
+            text = tail
+    denied = set()
+
+    def remove_negative(match):
+        denied.update(_job_city_values(match[1]))
+        return ''
+
+    text = _JOB_CITY_NEGATIVE.sub(remove_negative, text)
+    text = re.sub(r'(?:不要|不考虑|排除|不看|不找|不接受|不支持)(?:全国|不限|无所谓城市)', '', text)
+    choices = []
+    for match in _JOB_CITY_CHAIN.finditer(text):
+        before = re.split(r'[，,。；;！？!?、]', text[:match.start()])[-1]
+        after = re.split(r'[，,。；;！？!?、]', text[match.end():])[0]
+        cities = _job_city_values(match.group())
+        if re.match(r'(?:(?:均|都|一律|皆)?(?:不考虑|不去|不要|不接受|不看|不找|不行|不可以)|之外|以外)', after):
+            denied.update(cities)
+            continue
+        if (re.search(r'(?:'+_JOB_CITY_NOISE+r')(?:在|位于|地点|为|是|[:：])?$', before)
+                or re.match(r'(?:的)?(?:'+_JOB_CITY_NOISE+r')', after)):
+            continue
+        cities = [city for city in cities if city not in denied]
+        if cities:
+            choices.append(cities)
+    # Explicit cities outrank a conversational "either is fine".
+    if not denied and (re.search(r'(?:城市|地点|地域|地区)不限|不限(?:城市|地点|地域|地区)|无所谓城市|(?:^|[，,。；;：:])不限(?:[，,。；;！!]|$)', text)
+            or re.search(r'(?:^|[，,。；;：:])全国(?:都可以|均可|不限|范围|岗位|求职|$)|(?:找|搜|看|接受|考虑|范围[:：]?)全国', text)):
+        return '不限', denied
+    if choices:
+        return '、'.join(choices[-1]), denied
+    if not denied and re.search(r'(?:^(?:都可以|都行|均可)$|(?:城市|地点|地域|地区)(?:都可以|都行|均可))', text):
+        return '不限', denied
+    return None, denied
+
+
 def resolve_job_search_task(user: Dict[str, Any], latest_text: str, explicit_request: Optional[str]) -> Optional[Dict[str, Any]]:
     """Continue an explicitly requested job search across clarification turns."""
     existing = deepcopy(user.get("active_agent_task") or {})
@@ -1354,11 +1405,12 @@ def resolve_job_search_task(user: Dict[str, Any], latest_text: str, explicit_req
         }
         role_aliases.update(r["name"].lower().replace(" ", "") for r in seeker.CATALOG["roles"])
         role_answer = any(alias in compact for alias in role_aliases)
-        city_answer = any(city.lower() in compact for city in JOB_SEARCH_CITIES) or any(
-            marker in compact for marker in ("不限", "全国", "都可以", "无所谓城市", "不想回答", "不方便说", "不方便透露", "跳过", "保密")
+        choice, denied = _job_city_choice(compact)
+        city_answer = choice is not None or bool(denied) or any(
+            marker in compact for marker in ("不想回答", "不方便说", "不方便透露", "跳过", "保密")
         )
         explicit_resume = any(marker in compact for marker in ("继续搜索", "继续找岗位", "重试搜索", "重新搜索", "开始搜索"))
-        explicit_correction = any(marker in compact for marker in ("更正", "改按", "改成", "之前说")) and bool(role_answer or city_answer)
+        explicit_correction = any(marker in compact for marker in ("更正", "改按", "改成", "之前说", "换成", "改为", "不要", "不考虑")) and bool(role_answer or city_answer)
         if not explicit_resume and not explicit_correction and not (
             ("target_role" == pending_field and role_answer)
             or ("city" == pending_field and city_answer)
@@ -1390,20 +1442,13 @@ def resolve_job_search_task(user: Dict[str, Any], latest_text: str, explicit_req
         task["cohort"] = "实习"
     elif not social and any(k in text for k in ("校招", "应届")):
         task["cohort"] = "校招"
-    city_matches = [
-        (match.start(), city)
-        for city in JOB_SEARCH_CITIES
-        for match in re.finditer(re.escape(city.lower()), text)
-    ]
-    if city_matches:
-        # A correction often mentions the stale value first (“之前说上海，现
-        # 在按杭州”). Use the last explicit city in this turn, not the first
-        # city in a fixed list, so a changed condition invalidates old results.
-        task["city"] = max(city_matches, key=lambda item: item[0])[1]
-    if any(value in text for value in ("不限", "全国", "都可以", "无所谓城市")):
-        task["city"] = "不限"
-    elif "远程" in text:
-        task["city"] = "远程"
+    chosen_city, denied_cities = _job_city_choice(text)
+    if chosen_city is not None:
+        task["city"] = chosen_city
+        task["city_needs_confirmation"] = False
+    elif denied_cities:
+        task["city"] = "、".join(city for city in market._base_names(task.get("city") or "") if city not in denied_cities)
+        task["city_needs_confirmation"] = not bool(task["city"])
     years = re.search(r"((?<![\d.至~–-])\d{1,2}(?:\.\d+)?\s*(?:年以上|年经验|年)|应届|校招|在校生)", text)
     if years:
         task["years"] = years.group(1).replace(" ", "")
@@ -1414,7 +1459,7 @@ def resolve_job_search_task(user: Dict[str, Any], latest_text: str, explicit_req
     remembered_city = (memory.get("target_city") or {}).get("value") if isinstance(memory.get("target_city"), dict) else None
     if not task.get("role"):
         task["role"] = "、".join(profile.get("target_roles") or []) or str(remembered_role or "")
-    if not task.get("city"):
+    if not task.get("city") and not denied_cities and not task.get("city_needs_confirmation"):
         task["city"] = "、".join(profile.get("cities") or []) or str(remembered_city or "")
     if not task.get("years") and experience.profile_years(user) is not None:
         task["years"] = f"{profile['years_experience']:g}年经验"
@@ -7091,7 +7136,9 @@ async def _execute_agent_task(user_id: str, task: Dict[str, Any], user: Dict[str
                         profile = user.get("career_profile") or {}
                         memory = user.get("career_memory") or {}
                         role = str(task.get("inputs", {}).get("role") or "") or "、".join(profile.get("target_roles") or []) or str((memory.get("target_role") or {}).get("value") or "")
-                        city = str(task.get("inputs", {}).get("city") or "") or "、".join(profile.get("cities") or []) or str((memory.get("target_city") or {}).get("value") or "")
+                        city = str(task.get("inputs", {}).get("city") or "")
+                        if not city and not task.get("inputs", {}).get("city_needs_confirmation"):
+                            city = "、".join(profile.get("cities") or []) or str((memory.get("target_city") or {}).get("value") or "")
                         if not role or not city:
                             task["missing_inputs"] = [label for label, value in (("目标岗位", role), ("目标城市或‘不限’", city)) if not value]
                             task["next_input"] = "target_role" if not role else "city"
@@ -7406,7 +7453,11 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                 return ChatResponse(response="已取消这项任务。已发出的查询可能仍会返回，但不会继续采用结果。")
             return ChatResponse(response="本条消息没有授权新操作。我保留了任务进度，回复「取消任务」可结束任务。")
         revise_markers = ("改成", "换成", "修改", "不对", "调整条件", "改一下")
-        if pending_task and task_request_type is None and any(marker in latest_compact for marker in revise_markers):
+        _, explicit_denied_cities = _job_city_choice(latest_user_text)
+        city_revision = pending_task and pending_task.get("type") == "job_recommendation" and (
+            bool(explicit_denied_cities) or any(marker in latest_compact for marker in ("改按", "改为", "改到", "更正", "调整为"))
+        )
+        if pending_task and task_request_type is None and (city_revision or any(marker in latest_compact for marker in revise_markers)):
             if pending_task.get("type") == "job_recommendation":
                 revised = resolve_job_search_task(
                     {**user_snapshot, "active_agent_task": {"type": "job_search", **(pending_task.get("inputs") or {})}},
@@ -7417,10 +7468,13 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                     inputs = pending_task.setdefault("inputs", {})
                     previous_request = inputs.get("request", "")
                     inputs.update(role=revised["role"], city=revised["city"], years=revised.get("years"),
+                                  city_needs_confirmation=bool(revised.get("city_needs_confirmation")),
                                   request=(previous_request + "\n" + latest_user_text)[-8000:])
                     if "context" in pending_task.get("outputs", {}):
                         pending_task["outputs"]["context"].update(role=revised["role"], city=revised["city"])
                 affected_steps = {"search", "rank", "verify"}
+                if pending_task.get("inputs", {}).get("city_needs_confirmation"):
+                    affected_steps.add("context")
             else:
                 revision_text = re.sub(r"^(?:改成|换成|修改(?:JD)?|调整条件|改一下)\s*[:：]?\s*", "", latest_user_text.strip(), flags=re.I)
                 body = _extract_task_jd(revision_text, allow_plain=True)
@@ -7482,9 +7536,10 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                         latest_user_text,
                     )
                     if continuation:
-                        pending_task.setdefault("inputs", {}).update({
-                            key: continuation[key] for key in ("role", "city", "years") if continuation.get(key)
-                        })
+                        inputs = pending_task.setdefault("inputs", {})
+                        inputs.update({key: continuation[key] for key in ("role", "city", "years") if continuation.get(key)})
+                        if "city_needs_confirmation" in continuation:
+                            inputs.update(city=continuation.get("city", ""), city_needs_confirmation=bool(continuation["city_needs_confirmation"]))
                         pending_task["missing_inputs"] = continuation.get("missing", [])
                         pending_task["next_input"] = "target_role" if not pending_task["inputs"].get("role") else "city" if not pending_task["inputs"].get("city") else None
                         if not continuation.get("missing"):
@@ -7543,7 +7598,10 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                 None,
             )
             if continuation_task:
-                pending_task.setdefault("inputs", {}).update({key: continuation_task[key] for key in ("role", "city", "years") if continuation_task.get(key)})
+                inputs = pending_task.setdefault("inputs", {})
+                inputs.update({key: continuation_task[key] for key in ("role", "city", "years") if continuation_task.get(key)})
+                if "city_needs_confirmation" in continuation_task:
+                    inputs.update(city=continuation_task.get("city", ""), city_needs_confirmation=bool(continuation_task["city_needs_confirmation"]))
                 pending_task["missing_inputs"] = continuation_task.get("missing", [])
                 pending_task["next_input"] = "target_role" if not pending_task["inputs"].get("role") else "city" if not pending_task["inputs"].get("city") else None
             if continuation_task and not continuation_task.get("missing"):
@@ -7583,7 +7641,10 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                 extracted = resolve_job_search_task(user_snapshot, latest_user_text, latest_user_text) or {}
                 task_inputs["years"] = extracted.get("years")
                 task_inputs["role"] = extracted.get("role") or "、".join(profile.get("target_roles") or []) or str((memory.get("target_role") or {}).get("value") or "")
-                task_inputs["city"] = extracted.get("city") or "、".join(profile.get("cities") or []) or str((memory.get("target_city") or {}).get("value") or "")
+                task_inputs["city_needs_confirmation"] = bool(extracted.get("city_needs_confirmation"))
+                task_inputs["city"] = "" if task_inputs["city_needs_confirmation"] else (
+                    extracted.get("city") or "、".join(profile.get("cities") or []) or str((memory.get("target_city") or {}).get("value") or "")
+                )
             missing_jd = task_request_type == "jd_resume" and not task_inputs["jd_text"]
             if missing_jd:
                 plan = [{**step, "status": "pending", "attempts": 0} for step in AGENTIC_TASK_PLANS["jd_resume"]]
@@ -7638,7 +7699,11 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
             conversation_profile_seed.get("pending_field") == "city"
             and any(marker in latest_user_text for marker in ("不想回答", "不方便说", "不方便透露", "不想说", "先跳过", "跳过这个", "不透露", "保密"))
         )
-        if search_task and ("city" in conversation_profile_seed.get("user_declined_to_answer", []) or city_declined_this_turn):
+        explicit_city, denied_this_turn = _job_city_choice(latest_user_text)
+        if search_task and explicit_city is not None and not city_declined_this_turn:
+            conversation_profile_seed["user_declined_to_answer"] = [field for field in conversation_profile_seed.get("user_declined_to_answer", []) if field != "city"]
+        if search_task and (city_declined_this_turn or ("city" in conversation_profile_seed.get("user_declined_to_answer", [])
+                            and explicit_city is None and not denied_this_turn and not search_task.get("city_needs_confirmation"))):
             search_task["city"] = "不限"
             search_task["missing"] = [item for item in search_task.get("missing", []) if "城市" not in item]
         search_results = None
@@ -7652,12 +7717,13 @@ async def _chat_core_uncached(request: ChatRequest, on_response_chunk: Optional[
                 search_query += " " + search_task["cohort"]
             if search_task.get("city") == "远程":
                 search_query = f"{search_query} 远程"
-            search_city = search_task.get("city") if search_task.get("city") not in {"不限", "远程"} else None
+            search_city = market.candidate_search_city(search_task.get("city"))
             try:
                 search_attempted = True
                 result = await search_jobs(JobSearchRequest(query=search_query, city=search_city, limit=8,
                     years_experience=experience.search_years(search_task.get("years")), user_id=request.user_id, refresh=any(w in latest_user_text for w in ("最新", "实时", "刷新", "重新搜索"))))
-                search_results = [job.model_dump() for job in result.jobs if job.verified_source and job.url]
+                search_results = [job.model_dump() for job in result.jobs if job.verified_source and job.url
+                                  and market.candidate_location_matches(job.model_dump(), search_task.get("city"))]
                 query_analysis = result.query_analysis
                 providers = [p for p in (query_analysis or {}).get("providers", []) if p.get("provider") != "daily_index"]
                 search_succeeded = bool(search_results) or not providers or any(p.get("ok") for p in providers)
