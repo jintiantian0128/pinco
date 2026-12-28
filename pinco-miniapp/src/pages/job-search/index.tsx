@@ -1,6 +1,6 @@
 import { savedCandidate } from '@/utils/job-search'
 import React, { useEffect, useRef, useState } from 'react'
-import { Picker, ScrollView, Text, Textarea, View } from '@tarojs/components'
+import { Button, Picker, ScrollView, Text, Textarea, View } from '@tarojs/components'
 import Taro, { useLoad } from '@tarojs/taro'
 import styles from './index.module.scss'
 import { searchJobsByPlatform } from '@/services/pinco'
@@ -21,6 +21,27 @@ const PLATFORM_TABS: Array<{ label: string; value: JobPlatform | 'all'; icon: st
 const EXPERIENCE = ['跟随档案', '不限', '应届生 · 0 年', '1 年', '2 年', '3 年', '4 年', '5 年']
 const CITY_OPTIONS = ['不限', '北京', '上海', '杭州', '深圳', '广州', '成都']
 
+type SearchParams = Parameters<typeof searchJobsByPlatform>[0]
+type SearchState =
+  | { status: 'idle' | 'loading' }
+  | { status: 'success'; results: JobSearchResult[] }
+  | { status: 'error'; message: string; params: SearchParams }
+
+const describeSearchError = (error: unknown) => {
+  const { statusCode, errMsg, message } = (error ?? {}) as {
+    statusCode?: number
+    errMsg?: string
+    message?: string
+  }
+  const detail = errMsg || message || ''
+  if (statusCode === 408 || statusCode === 504 || /timeout|timed out|超时/i.test(detail)) {
+    return '请求超时，请稍后重试。'
+  }
+  if (statusCode && statusCode >= 500) return '岗位搜索服务暂时不可用，请稍后重试。'
+  if (/request:fail|network|网络|连接/i.test(detail)) return '网络连接异常，请检查网络后重试。'
+  return '暂时无法完成搜索，请稍后重试。'
+}
+
 const JobSearchPage: React.FC = () => {
   usePageAnalytics('job-search')
   const [query, setQuery] = useState('')
@@ -28,9 +49,8 @@ const JobSearchPage: React.FC = () => {
   const requestNo = useRef(0)
   const [city, setCity] = useState('不限')
   const [platform, setPlatform] = useState<JobPlatform | 'all'>('all')
-  const [results, setResults] = useState<JobSearchResult[]>([])
-  const [loading, setLoading] = useState(false)
-  const [searched, setSearched] = useState(false)
+  const [search, setSearch] = useState<SearchState>({ status: 'idle' })
+  const loading = search.status === 'loading'
   const userId = usePincoStore((state) => state.userProfile?.user_id)
   const openConversation = usePincoStore((state) => state.openConversation)
   const jdAnalyze = usePincoStore((state) => state.jdAnalyze)
@@ -51,47 +71,49 @@ const JobSearchPage: React.FC = () => {
 
   useLoad((options) => {
     if (options?.q) {
-      setQuery(decodeURIComponent(options.q))
-      doSearch(decodeURIComponent(options.q))
+      const keyword = decodeURIComponent(options.q)
+      setQuery(keyword)
+      doSearch(keyword)
     }
   })
 
   useEffect(() => {
-    if (searched && query.trim()) {
-      doSearch()
+    if (search.status === 'idle') return
+    if (!query.trim()) {
+      requestNo.current++
+      setSearch({ status: 'idle' })
+      return
     }
+    doSearch()
   }, [platform, city, experienceIndex, userId])
 
-  const doSearch = async (q?: string, refresh = false) => {
-    const keyword = q || query
-    if (!keyword.trim()) return
+  const runSearch = async (params: SearchParams) => {
     const requestId = ++requestNo.current
-    setResults([])
-    setLoading(true)
-    setSearched(true)
+    setSearch({ status: 'loading' })
     try {
-      const platformParam = platform === 'all' ? undefined : platform
-      const resp = await searchJobsByPlatform({
-        user_id: userId,
-        years_experience: experienceIndex >= 2 ? experienceIndex - 2 : undefined,
-        ignore_profile_years: experienceIndex === 1,
-        query: keyword,
-        city: city === '不限' ? undefined : city,
-        platforms: platformParam,
-        refresh,
-        limit: 30,
-      })
+      const resp = await searchJobsByPlatform(params)
       if (requestId !== requestNo.current) return
-      let filtered = resp.jobs
-      filtered = filtered.filter((job) => job.verified_source && job.url)
-      setResults(filtered)
-    } catch (e) {
+      const results = resp.jobs.filter((job) => job.verified_source && job.url)
+      setSearch({ status: 'success', results })
+    } catch (error) {
       if (requestId !== requestNo.current) return
-      console.error('[JobSearch] failed', e)
-      Taro.showToast({ title: '搜索失败，请重试', icon: 'none' })
-    } finally {
-      if (requestId === requestNo.current) setLoading(false)
+      console.error('[JobSearch] failed', error)
+      setSearch({ status: 'error', message: describeSearchError(error), params })
     }
+  }
+
+  const doSearch = (keyword = query, refresh = false) => {
+    if (!keyword.trim()) return
+    return runSearch({
+      user_id: userId,
+      years_experience: experienceIndex >= 2 ? experienceIndex - 2 : undefined,
+      ignore_profile_years: experienceIndex === 1,
+      query: keyword,
+      city: city === '不限' ? undefined : city,
+      platforms: platform === 'all' ? undefined : platform,
+      refresh,
+      limit: 30,
+    })
   }
 
   const platformLabel = (p?: string) => {
@@ -124,7 +146,7 @@ const JobSearchPage: React.FC = () => {
         </View>
       </View>
 
-      {searched && !loading && <View className={styles.filterRow} onClick={() => doSearch(undefined, true)}>
+      {search.status === 'success' && <View className={styles.filterRow} onClick={() => doSearch(undefined, true)}>
         <Text className={styles.jobSource}>候选以原页为准 · 点此补查公开搜索结果</Text>
       </View>}
       <View className={styles.filterRow}>
@@ -153,14 +175,7 @@ const JobSearchPage: React.FC = () => {
       </View>
 
       <View className={styles.filterRow}>
-        <Picker mode="selector" range={EXPERIENCE} value={experienceIndex} onChange={e => {
-          const index = Number(e.detail.value)
-          if (index === experienceIndex) return
-          requestNo.current++
-          setResults([])
-          setLoading(false)
-          setExperienceIndex(index)
-        }}>
+        <Picker mode="selector" range={EXPERIENCE} value={experienceIndex} onChange={e => setExperienceIndex(Number(e.detail.value))}>
           <Text className={styles.cityChip}>工作经验 · {EXPERIENCE[experienceIndex]} ▾</Text>
         </Picker>
       </View>
@@ -171,7 +186,18 @@ const JobSearchPage: React.FC = () => {
           </View>
         )}
 
-        {!loading && searched && results.length === 0 && (
+        {search.status === 'error' && (
+          <View className={styles.emptyState}>
+            <Text className={styles.emptyTitle}>搜索失败</Text>
+            <Text className={styles.emptyDesc}>{search.message}</Text>
+            <Button className={styles.retryButton} onClick={() => {
+              setQuery(search.params.query)
+              return runSearch(search.params)
+            }}>重试</Button>
+          </View>
+        )}
+
+        {search.status === 'success' && search.results.length === 0 && (
           <View className={styles.emptyState}>
             <Text className={styles.emptyIcon}>🔍</Text>
             <Text className={styles.emptyTitle}>没有找到相关岗位</Text>
@@ -179,7 +205,7 @@ const JobSearchPage: React.FC = () => {
           </View>
         )}
 
-        {!loading && !searched && (
+        {search.status === 'idle' && (
           <View className={styles.emptyState}>
             <Text className={styles.emptyIcon}>💼</Text>
             <Text className={styles.emptyTitle}>搜索你感兴趣的岗位</Text>
@@ -194,7 +220,7 @@ const JobSearchPage: React.FC = () => {
           </View>
         )}
 
-        {results.map((job, idx) => (
+        {search.status === 'success' && search.results.map((job, idx) => (
           <View key={idx} className={styles.jobCard}>
             <View className={styles.jobHeader}>
               <Text className={styles.jobTitle}>{job.title}</Text>

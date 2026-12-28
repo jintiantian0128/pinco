@@ -217,6 +217,21 @@
   margin-bottom: 32rpx;
 }
 
+.retryButton {
+  width: fit-content;
+  padding: 0 36rpx;
+  border-radius: $radius-round;
+  background: $color-primary;
+  color: $color-text-white;
+  font-size: $font-size-md;
+  font-weight: $font-weight-semibold;
+  line-height: 80rpx;
+
+  &::after {
+    border: 0;
+  }
+}
+
 .hotTags {
   display: flex;
   flex-wrap: wrap;
