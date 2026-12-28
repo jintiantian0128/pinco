@@ -113,6 +113,49 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(self.current()["outcome"], "met")
         self.assertIn("补充检索", reply.response)
 
+    def test_natural_multicity_agent_plan_persists_or_and_filters(self):
+        self.plan("按我的背景推荐岗位并排序，上海或北京均可，想看2个岗位")
+        self.assertEqual(self.current()["inputs"]["city"],"上海、北京")
+        a=sample("上海","https://jobs.example/city-a"); b=sample("北京","https://jobs.example/city-b"); wrong=sample("杭州","https://jobs.example/city-wrong")
+        with patch.object(main,"current_market",return_value=[]),patch.object(main,"search_jobs",return_value=result(a,b,wrong)) as search,patch.object(main,"llm_chat_with_fallback",return_value='{"action":"stop"}'):
+            reply=self.say("确认开始")
+        self.assertEqual(search.call_args.args[0].city,"上海、北京")
+        self.assertEqual({j["url"] for j in reply.search_results},{a.url,b.url})
+        self.assertEqual(self.current()["inputs"]["city"],"上海、北京")
+
+    def test_negative_city_revision_waits_then_accepts_multicity_same_task(self):
+        self.plan("按我的背景推荐岗位并排序，想看2个岗位")
+        original=self.current()["id"]
+        self.say("不要上海")
+        self.assertEqual(self.current()["id"],original)
+        self.assertEqual(self.current()["inputs"]["city"],"")
+        self.assertTrue(self.current()["inputs"]["city_needs_confirmation"])
+        self.assertEqual(self.current()["status"],"awaiting_confirmation")
+        with patch.object(main,"search_jobs") as search,patch.object(main,"llm_chat_with_fallback") as model:
+            self.say("确认开始")
+            search.assert_not_called();model.assert_not_called()
+        self.assertEqual(self.current()["next_input"],"city")
+        a=sample("北京","https://jobs.example/beijing");b=sample("杭州","https://jobs.example/hangzhou")
+        with patch.object(main,"current_market",return_value=[]),patch.object(main,"search_jobs",return_value=result(a,b)) as search:
+            reply=self.say("北京、杭州")
+        self.assertEqual(search.call_args.args[0].city,"北京、杭州")
+        self.assertEqual(self.current()["id"],original)
+        self.assertEqual(self.current()["inputs"]["city"],"北京、杭州")
+        self.assertEqual({j["location"] for j in reply.search_results},{"北京","杭州"})
+
+    def test_missing_city_plan_accepts_multicity_after_confirmation(self):
+        state=self.store.load();state["users"][self.uid]["career_profile"]["cities"]=[];self.store.save(state)
+        self.plan("按我的背景推荐岗位并排序，想看2个岗位")
+        tid=self.current()["id"]
+        with patch.object(main,"search_jobs") as search:
+            self.say("确认开始");search.assert_not_called()
+        self.assertEqual(self.current()["next_input"],"city")
+        with patch.object(main,"current_market",return_value=[]),patch.object(main,"search_jobs",return_value=result(sample("上海","https://jobs.example/a"),sample("北京","https://jobs.example/b"))) as search:
+            reply=self.say("上海、北京")
+        self.assertEqual(search.call_args.args[0].city,"上海、北京")
+        self.assertEqual(self.current()["id"],tid)
+        self.assertEqual({j["location"] for j in reply.search_results},{"上海","北京"})
+
     def test_multicity_agent_task_keeps_real_source_alias_and_excludes_country_unknown(self):
         state = self.store.load()
         state["users"][self.uid]["career_profile"]["cities"] = ["上海", "深圳"]
