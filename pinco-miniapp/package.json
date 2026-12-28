@@ -10,7 +10,7 @@
     "framework": "React"
   },
   "scripts": {
-    "test:chat": "node --test chat-turn.test.mjs mine-feedback.test.mjs market-search.test.mjs career-confirmation.test.mjs job-search.test.mjs",
+    "test:chat": "node --test chat-turn.test.mjs mine-feedback.test.mjs market-search.test.mjs career-confirmation.test.mjs job-search.test.mjs booking-chat.test.mjs",
     "build:weapp": "taro build --type weapp",
     "build:swan": "taro build --type swan",
     "build:alipay": "taro build --type alipay",

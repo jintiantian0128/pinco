@@ -448,3 +448,47 @@ test('discard a draft-only conversation locally, and clearing all history drops 
   assert.equal(h.stored.has('pinco_composer_drafts_v1'), false)
   assert.equal(Object.keys(h.getState().composerDrafts).length, 0)
 })
+
+const bookingDeferred = () => { let resolve,reject; const promise=new Promise((a,b)=>{resolve=a;reject=b}); return {promise,resolve,reject} }
+const bookingRow = (id='booking-a',status_code='intent_submitted')=>({id,status_code})
+const bookingNotice = id=>({id})
+const bookingPayload={expert_id:'synthetic-expert',expert_name:'Synthetic',topic:'职业方向',slot:'2026-12-30 10:00',desc:'合成描述',consultation_type:'chat'}
+async function bookingReadFixture(){
+ const {create}=await import('zustand')
+ const reads=[],notices=[],creates=[],cancels=[],bootstraps=[]
+ const pending=(list,data)=>{const d=bookingDeferred();list.push({...data,...d});return d.promise}
+ const noop=()=>{}
+ const modules={zustand:{create},'@tarojs/taro':{getStorageSync:noop,setStorageSync:noop,removeStorageSync:noop,showToast:noop},
+  '@/services/pinco':{createBooking:payload=>pending(creates,{payload}),bootstrapMiniapp:payload=>pending(bootstraps,{payload})},
+  '@/utils/format':{buildConversationTitle:()=> '测试对话'}, '@/utils/session':{getBootstrapPayload:async()=>({})}, '@/utils/wechat':{getMiniappRuntimeInfo:()=>({})},
+  '@/services/analytics':{trackProductEvent:noop},'@/services/api':{setApiSessionToken:noop,setApiSessionRecoveryHandler:noop,getApiBaseUrl:()=> 'fixture',apiRequest:(path,method,data)=>{
+   if(path.startsWith('/api/v1/bookings?'))return pending(reads,{path})
+   if(path.startsWith('/api/v1/notifications?'))return pending(notices,{path})
+   if(path.endsWith('/cancel'))return pending(cancels,{path,method,data})
+   if(path.startsWith('/api/v1/workspace/reminders?'))return Promise.resolve({reminders:[]})
+   throw Error('unexpected API '+path)
+  }}}
+ const exports={};vm.runInNewContext(storeCode,{exports,require:id=>{assert.ok(id in modules,id);return modules[id]},console:{error(){},warn(){},info(){}},Date,setTimeout,clearTimeout,process:{env:{TARO_ENV:'weapp'}}})
+ const store=exports.usePincoStore;store.setState({userProfile:{user_id:'synthetic-user'},bookings:[bookingRow()],notifications:[bookingNotice('old-notice')]})
+ return {store,reads,notices,creates,cancels,bootstraps, state:()=>store.getState(),refresh:()=>store.getState().refreshBookings(),create:()=>store.getState().createBookingOrder(bookingPayload),cancel:()=>store.getState().cancelBookingOrder('booking-a'),bootstrap:()=>store.getState().bootstrap()}
+}
+const bookingFlush=async()=>{await Promise.resolve();await Promise.resolve()}
+test('actual booking store commits successful list before notice completes; notice failure retains existing notice',async()=>{
+ const h=await bookingReadFixture(); const p=h.refresh();h.reads[0].resolve({bookings:[bookingRow('booking-a','confirmed')]});await bookingFlush();assert.equal(h.state().bookings[0].status_code,'confirmed');assert.equal(h.state().notifications[0].id,'old-notice');h.notices[0].reject(Error('offline'));await p;assert.equal(h.state().bookings[0].status_code,'confirmed');assert.equal(h.state().notifications[0].id,'old-notice')
+})
+test('actual booking store independent notice success and failed/malformed booking retain list',async()=>{
+ const h=await bookingReadFixture();const p=h.refresh();const rejected=assert.rejects(p,/offline/);h.reads[0].reject(Error('offline'));h.notices[0].resolve({notifications:[bookingNotice('current-notice')]});await rejected;await bookingFlush();assert.equal(h.state().bookings[0].status_code,'intent_submitted');assert.equal(h.state().notifications[0].id,'current-notice');const next=h.refresh();const invalid=assert.rejects(next,/格式无效/);h.reads[1].resolve({});h.notices[1].resolve({notifications:[]});await invalid;assert.equal(h.state().bookings.length,1);assert.equal(h.state().notifications.length,0);const last=h.refresh();h.reads[2].resolve({bookings:[]});h.notices[2].resolve({notifications:[]});await last;assert.equal(h.state().bookings.length,0)
+})
+test('actual booking store late same-user older response cannot revert current status or notifications',async()=>{
+ const h=await bookingReadFixture();const old=h.refresh(),latest=h.refresh();h.reads[1].resolve({bookings:[bookingRow('booking-a','confirmed')]});h.notices[1].resolve({notifications:[bookingNotice('new-notice')]});await latest;h.reads[0].resolve({bookings:[bookingRow()]});h.notices[0].resolve({notifications:[bookingNotice('stale-notice')]});await old;assert.equal(h.state().bookings[0].status_code,'confirmed');assert.equal(h.state().notifications[0].id,'new-notice')
+})
+test('actual booking store create and cancel preserve mutation result against old and in-flight lists',async()=>{
+ const h=await bookingReadFixture();const old=h.refresh();const create=h.create();const during=h.refresh();h.creates[0].resolve({bookings:[bookingRow(),bookingRow('booking-new')],service_timeline:[]});await create;h.reads[0].resolve({bookings:[bookingRow()]});h.reads[1].resolve({bookings:[bookingRow()]});h.notices[0].resolve({notifications:[]});h.notices[1].resolve({notifications:[]});await Promise.all([old,during]);assert.equal(h.state().bookings.length,2)
+ const stale=h.refresh();const cancel=h.cancel();h.cancels[0].resolve({booking:bookingRow('booking-a','cancelled')});await cancel;h.reads[2].resolve({bookings:[bookingRow(),bookingRow('booking-new')]});h.notices[2].resolve({notifications:[]});await stale;assert.equal(h.state().bookings[0].status_code,'cancelled');const latest=h.refresh();h.reads[3].resolve({bookings:[bookingRow('booking-a','cancelled'),bookingRow('booking-new','confirmed')]});h.notices[3].resolve({notifications:[bookingNotice('new-confirmation')]});await latest;assert.equal(h.state().bookings[1].status_code,'confirmed')
+})
+test('actual booking store older same-user bootstrap cannot overwrite newer appointment/notice snapshot',async()=>{
+ const h=await bookingReadFixture();const boot=h.bootstrap();await bookingFlush();assert.equal(h.bootstraps.length,1);const r=h.refresh();h.reads[0].resolve({bookings:[bookingRow('booking-a','confirmed')]});h.notices[0].resolve({notifications:[bookingNotice('newer-notice')]});await r;h.bootstraps[0].resolve({user:{user_id:'synthetic-user'},messages:[],bookings:[bookingRow()],notifications:[bookingNotice('old-bootstrap-notice')],service_timeline:[],service_health:{online:true},workspace:{jobs:[]}});await boot;assert.equal(h.state().bookings[0].status_code,'confirmed');assert.equal(h.state().notifications[0].id,'newer-notice')
+})
+test('actual booking store failed cancellation can recover on next successful refresh',async()=>{
+ const h=await bookingReadFixture();const cancel=h.cancel();const rejected=assert.rejects(cancel,/offline/);h.cancels[0].reject(Error('offline'));await rejected;const p=h.refresh();h.reads[0].resolve({bookings:[bookingRow('booking-a','confirmed')]});h.notices[0].resolve({notifications:[]});await p;assert.equal(h.state().bookings[0].status_code,'confirmed')
+})
