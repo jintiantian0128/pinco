@@ -841,9 +841,28 @@ export const usePincoStore = create<PincoState>((set, get) => ({
     const initialNoticeRequest = ++initialBookingSync.noticeIssued
     let runtimeInfo = defaultRuntimeInfo
     try {
-      const payload = await getBootstrapPayload()
+      let payload = await getBootstrapPayload()
       runtimeInfo = getMiniappRuntimeInfo(Boolean(payload.code))
-      const data = await bootstrapMiniapp(payload)
+      let data: Awaited<ReturnType<typeof bootstrapMiniapp>>
+      const delays = [1800, 5500]
+      for (let attempt = 0; ; attempt++) {
+        try {
+          data = await bootstrapMiniapp(payload)
+          break
+        } catch (error: any) {
+          const status = Number(error?.statusCode || 0)
+          const timedOut = !status && /timeout|timed out|超时/i.test(error?.errMsg || error?.message || '')
+          if (attempt >= delays.length || (timedOut ? attempt > 0 : ![502, 503, 504].includes(status))) throw error
+          const owner = get().userProfile?.user_id
+          await new Promise(resolve => setTimeout(resolve, delays[attempt]))
+          // Never resend a consumed WeChat code, or downgrade a login to device-only.
+          const fresh = await getBootstrapPayload()
+          if (owner !== get().userProfile?.user_id || !fresh.device_id || fresh.device_id !== payload.device_id ||
+            (payload.code && (!fresh.code || fresh.code === payload.code))) throw error
+          payload = fresh
+          runtimeInfo = getMiniappRuntimeInfo(Boolean(payload.code))
+        }
+      }
       setApiSessionToken(data.session_token)
 
       // Bootstrap's legacy messages are not scoped to a session. Never merge
