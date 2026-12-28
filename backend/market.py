@@ -132,7 +132,14 @@ def history(previous, incoming, now):
 
 def snapshot():
     try:
-        return json.loads((LOCAL if LOCAL.is_file() else SEED).read_text(encoding="utf8"))
+        if LOCAL.is_file():
+            return json.loads(LOCAL.read_text(encoding="utf8"))
+        base = json.loads(SEED.read_text(encoding="utf8"))
+        # Extend the original snapshot with dated public observations only.
+        # Do not renew timestamps on deployment, replay or local reads.
+        if SEED == BASE / "market_seed.json":
+            base.extend(json.loads((BASE / "reviewed_20261228.json").read_text(encoding="utf8")))
+        return base
     except (ValueError, OSError):
         return []
 
@@ -193,14 +200,19 @@ def relevance(query, title, body):
     return 0
 
 
-def matching(rows, query, city, platforms, now):
-    result = []
+def local_details(rows, city, platforms, now):
     cities = [c.strip() for c in re.split("[、,，]", city or "") if c.strip()]
     for row in rows:
         if row["platform"] not in platforms or not fresh(row, now):
             continue
         if cities and not any(c in ("不限", "全国") or c in row["location"] for c in cities):
             continue
+        yield row
+
+
+def matching(rows, query, city, platforms, now):
+    result = []
+    for row in local_details(rows, city, platforms, now):
         body = " ".join(row.get(k) or "" for k in ("summary", "jd_description", "requirements"))
         if not cohort_match(query, row["title"] + body):
             continue

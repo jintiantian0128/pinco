@@ -3,6 +3,7 @@ import { Button, Image, ScrollView, Text, Textarea, View } from '@tarojs/compone
 import Taro, { useDidHide, useDidShow, useLoad, useShareAppMessage, useUnload } from '@tarojs/taro'
 import classnames from 'classnames'
 import styles from './index.module.scss'
+import { replyLines, replyText } from '@/utils/chat-reply'
 import { usePincoStore } from '@/store/usePincoStore'
 import { ConversationScenario, JobProgressItem, JobSearchResult, MessageItem, MessageQuickAction } from '@/types/pinco'
 import { apiRequest, apiUploadFile } from '@/services/api'
@@ -327,12 +328,24 @@ const ConversationPage: React.FC = () => {
     void loadBrief()
     return () => { briefNo.current++ }
   }, [userProfile?.user_id])
-  useDidShow(() => { void loadBrief() })
+  const progressOpening = useRef(false)
+  useDidShow(() => {
+    progressOpening.current = false
+    void loadBrief()
+  })
   useEffect(() => { setToolsOpen(false); setNoticesOpen(false) }, [conversationId])
-  const showProgress = (id?: string) => {
-    setToolsOpen(false)
-    setNoticesOpen(false)
-    Taro.navigateTo({ url: '/pages/career/index' + (id ? '?job=' + encodeURIComponent(id) : '') })
+  const showProgress = async (id?: string) => {
+    if (progressOpening.current) return
+    progressOpening.current = true
+    try {
+      await Taro.navigateTo({ url: '/pages/career/index' + (id ? '?job=' + encodeURIComponent(id) : '') })
+      // Keep the lock until the conversation tab is visible again.
+      setToolsOpen(false)
+      setNoticesOpen(false)
+    } catch {
+      progressOpening.current = false
+      Taro.showToast({ title: '没能打开求职进展，请重试', icon: 'none' })
+    }
   }
   const saveSearchedJob = async (job: JobSearchResult, coach = false) => {
     const userId = userProfile?.user_id
@@ -554,7 +567,7 @@ const ConversationPage: React.FC = () => {
   }
 
   const handleShare = (message: MessageItem) => {
-    setShareTargetMessage(message)
+    setShareTargetMessage(message.role === 'assistant' ? {...message, content: replyText(message.content)} : message)
     setShowShareMenu(true)
   }
 
@@ -589,7 +602,7 @@ const ConversationPage: React.FC = () => {
   const handleOpenTextSelection = (message: MessageItem) => {
     setMessageActionTarget(null)
     setSelectionRange({ start: 0, end: 0 })
-    setSelectionMessage(message)
+    setSelectionMessage(message.role === 'assistant' ? {...message, content: replyText(message.content)} : message)
   }
 
   const handleCopySelection = () => {
@@ -814,7 +827,7 @@ const ConversationPage: React.FC = () => {
       return
     }
     if (item.kind === 'progress') {
-      Taro.navigateTo({ url: '/pages/career/index' })
+      void showProgress()
       return
     }
     if (item.kind === 'review') {
@@ -1434,16 +1447,22 @@ const ConversationPage: React.FC = () => {
     setShowEvidenceBuilder(false)
   }
 
-  const renderMessageContent = (content: string) => {
-    // Simple markdown-like formatting
-    const parts = content.split(/(\*\*.*?\*\*)/g)
-    return parts.map((part, i) => {
-      if (part.startsWith('**') && part.endsWith('**')) {
-        return <Text key={i} className={styles.boldText} userSelect>{part.slice(2, -2)}</Text>
-      }
-      return <Text key={i} userSelect>{part}</Text>
-    })
-  }
+  const renderReply = (content: string, streaming = false) => (
+    <View className={styles.reply}>
+      {replyLines(content, streaming).map((line, i) => {
+        const marker = line.kind === 'option' ? line.text.slice(0, 2) : line.kind === 'bullet' ? '•' : ''
+        return (
+          <View key={i} className={classnames(styles.replyLine,
+            line.kind === 'heading' && styles.replyHeading,
+            line.kind === 'option' && styles.replyOption,
+            line.paragraph && styles.replyParagraph)}>
+            {marker && <Text className={styles.replyMarker}>{marker}</Text>}
+            <Text userSelect className={styles.replyText}>{marker ? line.text.slice(marker.length + 1) : line.text}</Text>
+          </View>
+        )
+      })}
+    </View>
+  )
 
   interface Recommendation {
     icon: string
@@ -1748,13 +1767,13 @@ const ConversationPage: React.FC = () => {
                   ? () => setMessageActionTarget(message)
                   : undefined}
               >
-              <Text className={styles.messageContent} userSelect>
-                {renderMessageContent(message.content)}
-              </Text>
-              {message.role === 'assistant' && message.agentNextAction && (
+              {message.role === 'assistant' ? renderReply(message.content) :
+                <Text className={styles.messageContent} userSelect>{message.content}</Text>}
+              {message.role === 'assistant' && message.agentNextAction &&
+                !replyText(message.content).includes(replyText(message.agentNextAction)) && (
                 <View className={styles.agentNextAction}>
                   <Text className={styles.agentNextActionLabel}>学姐建议的下一步</Text>
-                  <Text className={styles.agentNextActionText}>{message.agentNextAction}</Text>
+                  <Text className={styles.agentNextActionText}>{replyText(message.agentNextAction)}</Text>
                 </View>
               )}
                 {message.type === 'image' && message.mediaUrl && (
@@ -1796,7 +1815,7 @@ const ConversationPage: React.FC = () => {
               {/* AI消息操作按钮 */}
               {message.role === 'assistant' && message.id !== 'welcome' && !isStreaming && (
                 <View className={styles.messageActions}>
-                  <View className={styles.actionBtn} onClick={() => handleCopyMessage(message.content)}>
+                  <View className={styles.actionBtn} onClick={() => handleCopyMessage(replyText(message.content))}>
                     <Text className={styles.actionBtnIcon}>📋</Text>
                     <Text className={styles.actionBtnText}>复制</Text>
                   </View>
@@ -2005,12 +2024,14 @@ const ConversationPage: React.FC = () => {
             <View className={classnames(styles.avatar, styles.avatarAssistant)}>
               <Text>P</Text>
             </View>
-            <View className={classnames(styles.messageBubble, styles.bubbleAssistant)}>
-              <Text className={styles.messageContent}>{streamingContent}</Text>
-              <View className={styles.typingIndicator}>
-                <View className={styles.typingDot} />
-                <View className={styles.typingDot} />
-                <View className={styles.typingDot} />
+            <View className={styles.messageContentWrap}>
+              <View className={classnames(styles.messageBubble, styles.bubbleAssistant)}>
+                {renderReply(streamingContent, true)}
+                <View className={styles.typingIndicator}>
+                  <View className={styles.typingDot} />
+                  <View className={styles.typingDot} />
+                  <View className={styles.typingDot} />
+                </View>
               </View>
             </View>
           </View>

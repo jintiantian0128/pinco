@@ -46,6 +46,24 @@ class CareerServiceTests(TestCase):
         self.assertFalse(self.brief()["notices"])
         self.assertFalse(self.brief()["watch"])
 
+    def test_empty_brief_to_search_keeps_profile_and_city(self):
+        profile = dict(user_id=self.uid, target_roles=["AI产品经理"], cities=["武汉"], years_experience=1,
+                       years_confirmed=True)
+        self.assertEqual(self.client.post("/api/v1/workspace/profile", json=profile).status_code, 200)
+        data = self.brief()
+        self.assertEqual(data["empty_reason"], "experience")
+        self.assertEqual(data["filtered"]["experience"], 6)
+        req = dict(user_id=self.uid, query=data["roles"][0], city=data["cities"], refresh=True)
+        with patch.object(main, "JSEARCH_API_KEY", ""), patch.object(main, "_baidu_search_jobs", return_value=[]):
+            def search(**changes):
+                response = self.client.post("/api/v1/jobs/search", json={**req, **changes})
+                self.assertEqual(response.status_code, 200)
+                return response.json()
+            self.assertEqual(search()["query_analysis"]["index_experience_filtered"], 6)
+            self.assertEqual(search(years_experience=4, city="南京")["total"], 0)
+            self.assertEqual(search(years_experience=4)["total"], 5)
+        self.assertEqual(self.brief()["empty_reason"], "experience")
+
     def test_correct_intern_search_to_social(self):
         user = {"active_agent_task": {"type": "job_search", "role": "AI产品实习",
                 "cohort": "实习", "city": "上海", "years": "校招"}}

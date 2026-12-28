@@ -659,12 +659,6 @@
   40% { transform: scale(1); opacity: 1; }
 }
 
-/* ---- 粗体文字 ---- */
-.boldText {
-  font-weight: 700;
-  color: $color-text-primary;
-}
-
 /* ---- 面试 / JD 输入栏 ---- */
 .interviewInputBar,
 .jdInputBar {
@@ -1022,6 +1016,47 @@
   word-break: break-all;
 }
 
+.reply {
+  font-size: $font-size-md;
+  line-height: 1.65;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: anywhere;
+  word-wrap: break-word;
+  text-align: left;
+}
+
+.replyLine {
+  display: flex;
+  align-items: flex-start;
+  max-width: 100%;
+  margin-top: 8rpx;
+}
+
+.replyHeading {
+  margin-top: 20rpx;
+  font-weight: 600;
+}
+
+// A separate column keeps markers inside the bubble even when the
+// native selectable text renders its own inner line boxes.
+.replyMarker {
+  flex: 0 0 1.25em;
+  color: $color-primary;
+  font-weight: 600;
+}
+
+.replyText {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.replyOption { margin-top: 12rpx; }
+.replyParagraph { margin-top: 22rpx; }
+.replyLine:first-child { margin-top: 0; }
+
 .timeText {
   display: block;
   margin-top: 8rpx;
@@ -1032,6 +1067,7 @@
 /* ---- AI消息操作按钮 ---- */
 .messageActions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8rpx;
   margin-top: 8rpx;

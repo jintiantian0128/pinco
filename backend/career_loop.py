@@ -105,17 +105,25 @@ def briefing(user, rows, now, limit=3):
     saved = user.get("jobs", [])
     existing = {market.identity(j.get("source_url")) for j in saved}
     years = experience.profile_years(user)
+    matched = set()
     seen = set()
+    filtered = {"experience": 0, "saved": 0, "conflict": 0}
     candidates = []
     counts = Counter()
     for query in roles:
         for item in market.matching(rows, query, cities, market.SITES, now):
-            if item["url"] in seen or experience.evaluate(item, years)[0]:
+            key = market.identity(item["url"])
+            if key in matched:
+                continue
+            matched.add(key)
+            if experience.evaluate(item, years)[0]:
+                filtered["experience"] += 1
                 continue
             seen.add(item["url"])
             fit = assessment(item, user)
             counts.update(fit["terms"])
-            if market.identity(item["url"]) in existing or fit["conflicts"]:
+            if key in existing or fit["conflicts"]:
+                filtered["saved" if key in existing else "conflict"] += 1
                 continue
             item.update(assessment=fit, query=query)
             candidates.append(item)
@@ -130,7 +138,20 @@ def briefing(user, rows, now, limit=3):
                 and not experience.evaluate({**v, "summary": v["note"]}, years)[0]
                 and v["url"] not in seen and (not cities or any(c in ("不限","全国") or c in v["location"] for c in cities.split("、")))
                 and any(market.cohort_match(q, v["title"] + v["note"]) and market.relevance(q, v["title"], v["note"]) for q in roles)]
+    reason = None
+    if not candidates:
+        if not roles:
+            reason = "no_role"
+        elif not matched:
+            reason = "no_match" if any(market.local_details(rows, cities, market.SITES, now)) else "no_details"
+        elif not seen:
+            reason = "experience"
+        elif not filtered["conflict"]:
+            reason = "saved"
+        else:
+            reason = "conflict"
     return {"roles": roles, "cities": cities, "sample_size": len(seen), "examples": examples[:3],
+            "empty_reason": reason, "filtered": filtered,
             "signals": [{"term": k, "count": v} for k, v in counts.most_common(5)],
             "catalog_version": seeker.CATALOG["version"], "candidates": candidates[:limit],
             "progress": progress(user),

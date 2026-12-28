@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react'
-import { ScrollView, Text, Textarea, View } from '@tarojs/components'
+import { Picker, ScrollView, Text, Textarea, View } from '@tarojs/components'
 import Taro, { useLoad, useDidShow, usePullDownRefresh } from '@tarojs/taro'
 import { apiRequest } from '@/services/api'
 import { usePincoStore } from '@/store/usePincoStore'
-import { savedCandidate } from '@/utils/job-search'
+import { emptyBriefText, savedCandidate } from '@/utils/job-search'
 import { CareerAgentTask, CareerWorkspace, WorkspaceJob, MarketBriefing, JobSearchResult, MarketExample } from '@/types/pinco'
 import styles from './index.module.scss'
 import { usePageAnalytics } from '@/hooks/usePageAnalytics'
@@ -68,6 +68,8 @@ const CareerPage: React.FC = () => {
   const openConversation = usePincoStore((state) => state.openConversation)
   const seedConversation = usePincoStore((state) => state.seedConversation)
   const startInterview = usePincoStore((state) => state.startInterview)
+  const practicePending = React.useRef(false)
+  const [openingPractice, setOpeningPractice] = useState('')
   const [workspace, setWorkspace] = useState<CareerWorkspace>(emptyWorkspace)
   const [catalog, setCatalog] = useState<Catalog | null>(null)
   const [family, setFamily] = useState('产品')
@@ -75,13 +77,17 @@ const CareerPage: React.FC = () => {
   const [memoryValue, setMemoryValue] = useState('')
   const [reviewBusy, setReviewBusy] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [workspaceError, setWorkspaceError] = useState(false)
+  const workspaceRequest = React.useRef(0)
   const [targetRoles, setTargetRoles] = useState('')
   const [years, setYears] = useState('')
   const [brief, setBrief] = useState<MarketBriefing | null>(null)
   const [briefError, setBriefError] = useState(false)
   const [anchor, setAnchor] = useState('')
   const [selectedJob, setSelectedJob] = useState('')
-  const [completeText, setCompleteText] = useState('')
+  const [jdDrafts, setJdDrafts] = useState<Record<string, string>>({})
+  const pendingJD = React.useRef(new Set<string>())
+  const [savingJD, setSavingJD] = useState(new Set<string>())
   const [editingJD, setEditingJD] = useState('')
   const requestNo = React.useRef(0)
   const jump = (to: string) => {
@@ -112,13 +118,33 @@ const CareerPage: React.FC = () => {
     } catch { Taro.showToast({title: '保存失败，请重试', icon: 'none'}) }
   }
   const completeJD = async (job: WorkspaceJob) => {
-    if (!userId || !completeText.trim()) return
+    const pending = pendingJD.current
+    const text = jdDrafts[job.id] || ''
+    if (!userId || pending.has(job.id)) return
+    if (!text.trim()) {
+      Taro.showToast({ title: '请先粘贴职位描述和任职要求', icon: 'none' })
+      return
+    }
+    pending.add(job.id)
+    setSavingJD(new Set(pending))
+    const currentUser = () => pendingJD.current === pending && usePincoStore.getState().userProfile?.user_id === userId
     try {
-      const res = await apiRequest<{job: WorkspaceJob}>('/api/v1/workspace/jobs/' + job.id + '/jd', 'PUT', {user_id: userId, jd_text: completeText})
+      const res = await apiRequest<{job: WorkspaceJob}>('/api/v1/workspace/jobs/' + job.id + '/jd', 'PUT', {user_id: userId, jd_text: text})
+      if (!currentUser()) return
+      if (res.job?.id !== job.id) throw new Error('岗位信息不一致，请重试')
       setWorkspace(current => ({...current, jobs: current.jobs.map(j => j.id === job.id ? res.job : j)}))
-      setEditingJD('')
-      setCompleteText('')
-    } catch (err: any) { Taro.showToast({ title: err.message || '补充失败，请重试', icon: 'none' }) }
+      setEditingJD(id => id === job.id ? '' : id)
+      setJdDrafts(current => {
+        const next = {...current}
+        delete next[job.id]
+        return next
+      })
+    } catch (err: any) {
+      if (currentUser()) Taro.showToast({ title: err?.message || '补充失败，请重试', icon: 'none' })
+    } finally {
+      pending.delete(job.id)
+      if (currentUser()) setSavingJD(new Set(pending))
+    }
   }
   const [cities, setCities] = useState('')
   const [strengths, setStrengths] = useState('')
@@ -139,6 +165,19 @@ const CareerPage: React.FC = () => {
 
   const splitItems = (value: string) => value.split(/[，,、\n]/).map((item) => item.trim()).filter(Boolean)
 
+  const [searchRole, setSearchRole] = useState('')
+  const [searchCity, setSearchCity] = useState('')
+  const roleOptions = brief?.roles || []
+  const cityOptions = splitItems(brief?.cities || '')
+  const roleIndex = Math.max(0, roleOptions.indexOf(searchRole))
+  const cityIndex = Math.max(0, cityOptions.indexOf(searchCity))
+  const searchPublic = () => {
+    const role = roleOptions[roleIndex]
+    if (!role) return
+    const city = cityOptions[cityIndex] || '不限'
+    Taro.navigateTo({url: '/pages/job-search/index?q=' + encodeURIComponent(role) + '&city=' + encodeURIComponent(city) + '&refresh=1'})
+  }
+
   const ensureUserId = async () => {
     const existing = usePincoStore.getState().userProfile?.user_id
     if (existing) return existing
@@ -152,24 +191,41 @@ const CareerPage: React.FC = () => {
   }
 
   const loadWorkspace = async () => {
-    if (!userId) return
+    const n = ++workspaceRequest.current
     setLoading(true)
+    setWorkspaceError(false)
     try {
+      if (!userId) {
+        if (!await ensureUserId() && n === workspaceRequest.current) setWorkspaceError(true)
+        return
+      }
       const data = await apiRequest<CareerWorkspace>(`/api/v1/workspace?user_id=${encodeURIComponent(userId)}`)
+      if (n !== workspaceRequest.current || usePincoStore.getState().userProfile?.user_id !== userId) return
       setWorkspace(data)
       setTargetRoles(data.career_profile.target_roles.join('、'))
       setYears(data.career_profile.years_confirmed || data.career_profile.years_experience ? String(data.career_profile.years_experience) : '')
       setCities(data.career_profile.cities.join('、'))
       setStrengths(data.career_profile.strengths.join('、'))
       setJobSearchDeadline(data.career_profile.job_search_deadline || '')
-    } catch (error: any) {
-      Taro.showToast({ title: error?.message || '加载失败', icon: 'none' })
+    } catch {
+      if (n === workspaceRequest.current) setWorkspaceError(true)
     } finally {
-      setLoading(false)
+      if (n === workspaceRequest.current) setLoading(false)
     }
   }
 
-  useEffect(() => { setBrief(null); setWorkspace(emptyWorkspace); loadWorkspace() }, [userId])
+  useEffect(() => {
+    setBrief(null)
+    setBriefError(false)
+    setWorkspace(emptyWorkspace)
+    setEditingJD('')
+    setJdDrafts({})
+    setSavingJD(new Set())
+    setSearchCity('')
+    setSearchRole('')
+    loadWorkspace()
+    return () => { workspaceRequest.current++; requestNo.current++; pendingJD.current = new Set() }
+  }, [userId])
   useEffect(() => { if (workspace !== emptyWorkspace) refreshBrief() }, [workspace])
   useDidShow(() => { if (workspace !== emptyWorkspace) refreshBrief() })
   useEffect(() => {
@@ -441,14 +497,42 @@ const CareerPage: React.FC = () => {
     }
   }
 
-  const practiceAgain = (position: string, job?: WorkspaceJob) => {
-    openConversation('interview', '围绕真实岗位做 10 分钟练习')
-    Taro.switchTab({ url: '/pages/conversation/index' })
-    startInterview(position, 10, {
-      company: job?.company,
-      jobId: job?.id,
-      jdText: job?.jd_text,
-    })
+  const canPractice = () => {
+    const state = usePincoStore.getState()
+    if (!userId || state.userProfile?.user_id !== userId) {
+      Taro.showToast({ title: '登录状态已变化，请重新打开求职进展', icon: 'none' })
+      return false
+    }
+    if (state.isSending) {
+      Taro.showToast({ title: '会话正在处理中，请稍后再试', icon: 'none' })
+      return false
+    }
+    return true
+  }
+
+  const openPracticeTab = async () => {
+    try {
+      await Taro.switchTab({ url: '/pages/conversation/index' })
+      return true
+    } catch {
+      Taro.showToast({ title: '没能打开会话，请再点一次', icon: 'none' })
+      return false
+    }
+  }
+
+  const practiceAgain = async (key: string, position: string, job?: WorkspaceJob) => {
+    if (practicePending.current || !canPractice()) return
+    const setup = { company: job?.company, jobId: job?.id, jdText: job?.jd_text }
+    practicePending.current = true
+    setOpeningPractice(key)
+    try {
+      if (!await openPracticeTab() || !canPractice()) return
+      openConversation('interview', '围绕真实岗位做 10 分钟练习')
+      await startInterview(position, 10, setup)
+    } finally {
+      practicePending.current = false
+      setOpeningPractice('')
+    }
   }
 
   const continueAgentTask = async (task: CareerAgentTask) => {
@@ -522,7 +606,8 @@ const CareerPage: React.FC = () => {
 
   const displayedJobs = [...workspace.jobs].sort((a,b) => Number(b.id === selectedJob) - Number(a.id === selectedJob))
   return (
-    <ScrollView className={styles.page} scrollY scrollIntoView={anchor}>
+    <ScrollView className={styles.page} scrollY scrollIntoView={anchor || undefined}>
+      <View className={styles.body}>
       <View className={styles.hero}>
         <Text className={styles.heroTitle}>我的求职进展</Text>
         <Text className={styles.heroDesc}>从第一份工作到下一次成长。选一个方向，看市场需要什么，再用你的经历练习。</Text>
@@ -541,6 +626,7 @@ const CareerPage: React.FC = () => {
           } catch { Taro.showToast({title: '更新失败，请重试', icon: 'none'}) }
         }}><Text>{brief.watch === false ? '开启会话内岗位与进度提醒' : '关闭会话内岗位与进度提醒'}</Text></View>}
         <Text className={styles.desc}>只在小程序内显示。手动设置的到期提醒单独保留。</Text>
+        {workspaceError && <View className={styles.secondaryButton} onClick={loadWorkspace}><Text>工作台同步失败，点此重试</Text></View>}
         {briefError && <Text className={styles.taskFailure} onClick={refreshBrief}>未能获取岗位动态，点击重试</Text>}
         {brief?.next && <View className={styles.next} onClick={() => { setSelectedJob(brief.next!.job_id); jump('coaching') }}>
           <Text className={styles.itemTitle}>{brief.next.title} · {jobStatuses.find(s => s[0] === brief.next?.status)?.[1]}</Text>
@@ -551,7 +637,7 @@ const CareerPage: React.FC = () => {
         {brief && brief.roles.length === 0 && <Text className={styles.itemText}>还没定目标，可以先试做一项任务。保存方向后，每次打开都会按你的条件查找机会。</Text>}
         {brief && brief.roles.length > 0 && <View>
           <Text className={styles.itemTitle}>{brief.roles.join('、')} · {brief.cities || '不限城市'}</Text>
-          <Text className={styles.desc}>近 48 小时索引里有 {brief.sample_size} 条相关详情。以下为样本提及次数，不能代表整个市场或硬性要求。</Text>
+          {brief.sample_size > 0 && <Text className={styles.desc}>近 48 小时收录 {brief.sample_size} 条相关详情，包含已保存的岗位。关键词次数仅代表这批样本。</Text>}
           <View className={styles.signals}>{brief.signals.map(x => <Text key={x.term}>{x.term} · {x.count}</Text>)}</View>
           {brief.candidates.map(job => <View key={job.url} className={styles.item}>
             <Text className={styles.itemTitle}>{job.title}</Text>
@@ -562,11 +648,26 @@ const CareerPage: React.FC = () => {
             {job.url && <Text className={styles.taskStep} onClick={() => Taro.setClipboardData({ data: job.url! })}>复制原始岗位链接</Text>}
             <View className={styles.secondaryButton} onClick={() => saveFromBrief(job)}><Text>保存并进入岗位辅导</Text></View>
           </View>)}
-          {!brief.candidates.length && <Text className={styles.itemText}>暂无新的可推荐详情，可调整方向或补充你自己的岗位。</Text>}
+          {!brief.candidates.length && <View className={styles.matchEmpty}>
+            <Text className={styles.itemText}>{emptyBriefText(brief)}</Text>
+            {roleOptions.length > 1 && <Picker mode="selector" range={roleOptions} value={roleIndex}
+              onChange={e => setSearchRole(roleOptions[Number(e.detail.value)])}>
+              <Text className={styles.choice}>补搜方向 · {roleOptions[roleIndex]} ▾</Text>
+            </Picker>}
+            {cityOptions.length > 1 && <Picker mode="selector" range={cityOptions} value={cityIndex}
+              onChange={e => setSearchCity(cityOptions[Number(e.detail.value)])}>
+              <Text className={styles.choice}>补搜城市 · {cityOptions[cityIndex]} ▾</Text>
+            </Picker>}
+            <View className={styles.button} onClick={searchPublic}><Text>补搜公开岗位 · {cityOptions[cityIndex] || '不限城市'} {roleOptions[roleIndex]}</Text></View>
+            <View className={styles.matchActions}>
+              <Text onClick={() => jump('profile')}>调整求职条件</Text>
+              <Text onClick={() => jump('coaching')}>{brief.empty_reason === 'saved' ? '查看已保存岗位' : '粘贴已有 JD'}</Text>
+            </View>
+          </View>}
           {brief.examples.map(ex => <View className={styles.item} key={ex.url} onClick={() => Taro.setClipboardData({data: ex.url})}>
-            <Text className={styles.itemTitle}>社招案例 · {ex.title}</Text>
+            <Text className={styles.itemTitle}>历史参考 · {ex.title}</Text>
             <Text className={styles.itemText}>{ex.company} · {ex.location} · {ex.requirements}</Text>
-            <Text className={styles.desc}>仅供对照，点击复制原始链接</Text>
+            <Text className={styles.desc}>仅供对照，在招状态未知。点击复制原始链接</Text>
           </View>)}
         </View>}
         <View className={styles.secondaryButton} onClick={() => jump('profile')}><Text>设置方向、城市和经验 →</Text></View>
@@ -781,9 +882,13 @@ const CareerPage: React.FC = () => {
             {!!job.outcomes?.length && <Text className={styles.itemText}>{job.outcomes.map(e => jobStatuses.find(x => x[0] === e.status)?.[1]).join(' → ')}</Text>}
             {(!job.jd_text || (!!job.source_url && job.jd_kind !== 'user_text')) && <View>
               <Text className={styles.taskNotice}>请核对岗位原文。摘要仅供初筛，补全后可生成材料和练习。</Text>
-              {editingJD !== job.id ? <View className={styles.secondaryButton} onClick={() => {setEditingJD(job.id);setCompleteText('')}}><Text>补充完整 JD</Text></View> : <View>
-                <Textarea className={styles.input} value={completeText} onInput={e => setCompleteText(e.detail.value)} maxlength={12000} placeholder="粘贴职位描述和任职要求" autoHeight />
-                <View className={styles.button} onClick={() => completeJD(job)}><Text>确认原文</Text></View>
+              {editingJD !== job.id ? <View className={styles.secondaryButton} onClick={() => setEditingJD(job.id)}><Text>补充完整 JD</Text></View> : <View>
+                <Textarea className={styles.input} value={jdDrafts[job.id] || ''} disabled={savingJD.has(job.id)}
+                  onInput={e => {
+                    const value = e.detail.value
+                    if (!pendingJD.current.has(job.id)) setJdDrafts(current => ({...current, [job.id]: value}))
+                  }} maxlength={12000} placeholder="粘贴职位描述和任职要求" autoHeight />
+                <View className={styles.button} onClick={() => completeJD(job)}><Text>{savingJD.has(job.id) ? '正在保存…' : '确认原文'}</Text></View>
               </View>}
             </View>}
             <ScrollView className={styles.statusScroller} scrollX>
@@ -795,7 +900,9 @@ const CareerPage: React.FC = () => {
             </ScrollView>
             {!!job.jd_text && (!job.source_url || job.jd_kind === 'user_text') && <View>
             <View className={styles.secondaryButton} onClick={() => generateMaterials(job)}><Text>{generatingJobId === job.id ? '生成中...' : '用证据生成定制材料'}</Text></View>
-            <View className={styles.secondaryButton} onClick={() => practiceAgain(job.title, job)}><Text>围绕这个岗位练10分钟</Text></View>
+            <View className={styles.secondaryButton} onClick={() => practiceAgain('job:' + job.id, job.title, job)}>
+              <Text>{openingPractice === 'job:' + job.id ? '正在打开会话…' : '围绕这个岗位练10分钟'}</Text>
+            </View>
             </View>}
             {job.materials?.match_summary && <Text className={styles.materialText}>匹配判断：{job.materials.match_summary}</Text>}
             {job.materials?.fit_decision && <Text className={styles.itemTitle}>投递建议：{job.materials.fit_decision === 'GO' ? '建议投递' : job.materials.fit_decision === 'MAYBE' ? '补关键证据后再投' : '暂不建议投递'}</Text>}
@@ -852,12 +959,15 @@ const CareerPage: React.FC = () => {
             {session.report.dimension_scores && <Text className={styles.itemText}>六维：{Object.entries(session.report.dimension_scores).map(([key, value]) => `${interviewDimensionLabels[key] || key} ${value}`).join(' · ')}</Text>}
             <Text className={styles.itemText}>做得好：{(session.report.strengths || []).join('、') || '报告未提供'}</Text>
             <Text className={styles.itemText}>下一步：{session.report.next_drill || (session.report.improvements || []).join('、')}</Text>
-            <View className={styles.secondaryButton} onClick={() => practiceAgain(session.position, workspace.jobs.find((job) => job.id === session.job_id))}><Text>再练10分钟</Text></View>
+            <View className={styles.secondaryButton} onClick={() => practiceAgain('session:' + session.id, session.position, workspace.jobs.find((job) => job.id === session.job_id))}>
+              <Text>{openingPractice === 'session:' + session.id ? '正在打开会话…' : '再练10分钟'}</Text>
+            </View>
             <View className={styles.secondaryButton} onClick={() => publishInterviewReport(session)}><Text>{session.community_post_id ? '✓ 已匿名发布到学社' : '匿名发布结构化复盘'}</Text></View>
           </View>
         ))}
       </View>
       <Text className={styles.footer}>{loading ? '正在同步云端工作区...' : '岗位、证据和材料会随你的微信用户态同步'}</Text>
+      </View>
     </ScrollView>
   )
 }

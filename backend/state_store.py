@@ -421,15 +421,19 @@ class MySQLStateStore(StateStore):
             with connection.cursor() as cursor:
                 key = ("pinco_market",)
                 query = f"SELECT state_json FROM `{self.table}` WHERE state_key=%s"
-                cursor.execute(query, key)
+                # Writers need a current locking read, not a full unlocked copy
+                # of the entire index followed by a second read of that same row.
+                cursor.execute(query + (" FOR UPDATE" if write else ""), key)
                 row = cursor.fetchone()
                 state = json.loads(row[0]) if row else {}
                 if write or state.get("market_version") != version:
                     if not row:
                         cursor.execute(f"INSERT IGNORE INTO `{self.table}` (state_key,state_json) VALUES (%s,%s)",
                                        (*key, "{}"))
-                    cursor.execute(query + " FOR UPDATE", key)
-                    state = json.loads(cursor.fetchone()[0])
+                    if not row or not write:
+                        cursor.execute(query + " FOR UPDATE", key)
+                        row = cursor.fetchone()
+                        state = json.loads(row[0])
                     if state.get("market_version") != version:
                         if "market_history" not in state:
                             cursor.execute(query, ("pinco_state",))
@@ -440,7 +444,9 @@ class MySQLStateStore(StateStore):
                         migrate(state)
                     result = operation(state["market_history"])
                     payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-                    cursor.execute(f"UPDATE `{self.table}` SET state_json=%s WHERE state_key=%s", (payload, *key))
+                    # A lost receipt can result in an identical replay.
+                    if payload != row[0]:
+                        cursor.execute(f"UPDATE `{self.table}` SET state_json=%s WHERE state_key=%s", (payload, *key))
                 else:
                     result = operation(state["market_history"])
             connection.commit()

@@ -1,7 +1,7 @@
 @use '@/styles/variables.scss' as *;
 
 .page {
-  min-height: 100vh;
+  height: 100vh;
   background: $color-bg-page;
   display: flex;
   flex-direction: column;
@@ -63,10 +63,12 @@
 
 .cityFilter {
   display: flex;
+  flex-wrap: wrap;
   gap: 12rpx;
 }
 
 .cityChip {
+  display: inline-block;
   padding: 8rpx 20rpx;
   border-radius: $radius-round;
   background: $color-bg-page;
@@ -74,13 +76,12 @@
   color: $color-text-secondary;
 }
 
-.cityChipActive {
-  background: rgba($color-primary, 0.1);
-  color: $color-primary;
-}
-
 .results {
   flex: 1;
+  height: 0;
+}
+
+.resultBody {
   padding: 20rpx $page-padding;
 }
 
@@ -215,6 +216,21 @@
   color: $color-text-secondary;
   display: block;
   margin-bottom: 32rpx;
+}
+
+.retryButton {
+  width: fit-content;
+  padding: 0 36rpx;
+  border-radius: $radius-round;
+  background: $color-primary;
+  color: $color-text-white;
+  font-size: $font-size-md;
+  font-weight: $font-weight-semibold;
+  line-height: 80rpx;
+
+  &::after {
+    border: 0;
+  }
 }
 
 .hotTags {

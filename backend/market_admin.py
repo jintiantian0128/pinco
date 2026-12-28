@@ -5,7 +5,7 @@ import json
 import market
 
 FIELDS = ("title", "company", "location", "summary", "jd_description", "requirements", "salary_range")
-SEED_VERSION = "2026-12-21.v1"
+SEED_VERSION = "2026-12-28.v2"
 
 
 def migrate(state, now, require_seed=False):

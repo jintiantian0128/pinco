@@ -782,6 +782,17 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(update["confirmed_facts"], [])
         self.assertEqual(main._strip_question_sentences("你多大？先看你做过的项目，再判断可迁移能力。"), "先看你做过的项目，再判断可迁移能力。")
 
+    def test_question_filter_preserves_previous_lines_and_removes_detached_choices(self):
+        intro = "- **面试练习**：行为面和专业面都能练\n- **岗位检索**：打开原页面确认"
+        for label in ["**A** 技术深挖", "- **A.** 技术深挖", "A、技术深挖"]:
+            text = intro + "\n你上次卡在哪？\n\n" + label + "\n**B** 案例题\n\n回一个字母，我就出题。\n保留这句。"
+            self.assertEqual(main._strip_question_sentences(text), intro + "\n\n保留这句。")
+        self.assertEqual(main._strip_question_sentences("先看项目。准备好了吗？\n**A** 项目\n**B** 职责"), "先看项目。")
+
+    def test_question_filter_keeps_reference_links_and_real_comparisons(self):
+        text = "A. 研发\nB. 产品\n来源：https://example.org/job?id=42&city=sh"
+        self.assertEqual(main._strip_question_sentences(text), text)
+
     def test_conversation_profile_fields_can_be_forgotten(self):
         with tempfile.TemporaryDirectory() as directory:
             store = JsonFileStateStore(os.path.join(directory, "state.json"), main.default_beta_state)

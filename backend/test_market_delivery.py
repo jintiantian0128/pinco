@@ -87,3 +87,21 @@ class MarketDeliveryTests(TestCase):
         daily_market.discover(search, 1, delay=lambda _: None, cities=daily_market.CITIES)
         self.assertEqual(set(calls), {(city, i) for city in daily_market.CITIES
                                       for i in range(len(daily_market.KEYWORDS))})
+
+    def test_scheduled_recovery_after_two_503s(self):
+        self.send.side_effect = [io.BytesIO(b'{"status":"online"}'),
+            HTTPError(daily_market.ENDPOINT, 503, "busy", {}, None),
+            HTTPError(daily_market.ENDPOINT, 503, "busy", {}, None),
+            io.BytesIO(b'{"received":1,"eligible":0,"history":1}')]
+        self.assertEqual(daily_market.deliver(self.rows)["received"], 1)
+        calls = [c.args[0] for c in self.send.call_args_list]
+        self.assertTrue(calls[0].endswith('/health'))
+        self.assertEqual([r.data for r in calls[1:]], [calls[1].data]*3)
+        self.assertEqual([c.args[0] for c in daily_market.time.sleep.call_args_list], [8,35])
+
+    def test_scheduled_auth_failure_is_terminal(self):
+        self.send.side_effect = [io.BytesIO(b'{"status":"online"}'),
+                                 HTTPError(daily_market.ENDPOINT, 403, "denied", {}, None)]
+        with self.assertRaises(HTTPError):
+            daily_market.deliver(self.rows)
+        self.assertEqual(self.send.call_count, 2)
