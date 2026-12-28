@@ -2190,19 +2190,35 @@ async def require_user_session(request: Request, call_next):
     if request.method == "OPTIONS" or not path.startswith("/api/v1/") or path == "/api/v1/miniapp/bootstrap":
         return await call_next(request)
 
-    claimed_user_id = request.query_params.get("user_id") or request.query_params.get("expert_user_id")
+    identity_fields = {"user_id", "expert_user_id"}
+    claimed = {value for key, value in request.query_params.multi_items()
+               if key in identity_fields and value}
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        content_type = request.headers.get("content-type", "")
-        if "application/json" in content_type.lower():
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if (not content_type or content_type == "application/json"
+                or (content_type.startswith("application/") and content_type.endswith("+json"))):
+            # Preserve duplicate keys for authentication rather than silently
+            # choosing a different identity from the endpoint's JSON parser.
+            class ObjectPairs(list):
+                pass
+
             try:
-                body = await request.json()
-                if isinstance(body, dict):
-                    body_identity = body.get("user_id") or body.get("expert_user_id")
-                    if claimed_user_id and body_identity and claimed_user_id != body_identity:
+                body = json.loads(await request.body(), object_pairs_hook=ObjectPairs)
+            except (ValueError, UnicodeDecodeError):
+                body = None  # Leave malformed JSON to the handler; retain query claims.
+            if isinstance(body, ObjectPairs):
+                for key, value in body:
+                    if key not in identity_fields:
+                        continue
+                    if value is None or value == "":
+                        continue
+                    if not isinstance(value, str):
                         return JSONResponse(status_code=401, content={"detail": "会话身份不一致"})
-                    claimed_user_id = body_identity or claimed_user_id
-            except Exception:
-                claimed_user_id = None
+                    claimed.add(value)
+
+    if len(claimed) > 1:
+        return JSONResponse(status_code=401, content={"detail": "会话身份不一致"})
+    claimed_user_id = next(iter(claimed), None)
 
     # Read-only public catalog/health calls and legacy LLM endpoints without a
     # user identity remain callable. Any request claiming a user must prove the
