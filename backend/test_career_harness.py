@@ -286,6 +286,119 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(search.call_count, 1)
         llm.assert_not_called()
 
+    def test_missing_jd_waits_without_model_then_same_task_requires_confirmation(self):
+        with patch.object(main,"llm_chat_with_fallback") as model:
+            first=self.say("按这个JD改简历")
+            task=self.current(); tid=task["id"]; old_code=main.plan_code(task)
+            self.assertEqual(task["status"],"awaiting_input")
+            self.assertEqual(task["next_input"],"jd_text")
+            self.assertEqual(task["inputs"]["jd_text"],"")
+            self.assertIn("真实岗位",first.response)
+            for message in ("确认开始","继续任务","https://example.invalid/job","AI产品经理","还没有JD","[agent_jd_resume]", "[agent_jd_resume] 请帮我优化简历吧", "[agent_jd_resume] 我想转AI产品", "[agent_jd_resume] 客服知识库"):
+                self.say(message)
+                self.assertEqual(self.current()["id"],tid)
+                self.assertEqual(self.current()["status"],"awaiting_input")
+            body="负责知识库检索流程，要求掌握Python"
+            self.say(body)
+            self.assertEqual(self.current()["id"],tid)
+            self.assertEqual(self.current()["status"],"awaiting_confirmation")
+            self.assertEqual(self.current()["inputs"]["jd_text"],body)
+            self.assertFalse(self.current()["outputs"])
+            self.say("确认开始（计划 "+old_code+"）")
+            self.assertEqual(self.current()["status"],"awaiting_confirmation")
+            model.assert_not_called()
+        draft=json.dumps({"resume_bullets":[{"text":"搭建知识库检索流程","evidence_ids":["ev"]}]})
+        with patch.object(main,"llm_chat_with_fallback",side_effect=[draft,'{"keep":[0]}']) as model:
+            reply=self.say("确认开始")
+        self.assertEqual(self.current()["status"],"completed")
+        self.assertEqual(model.call_count,2)
+        prompt=str(model.call_args_list[0])
+        self.assertIn(body,prompt)
+        self.assertIn("搭建知识库检索流程",reply.response)
+
+    def test_pure_command_with_old_resume_still_needs_jd(self):
+        state=self.store.load(); user=state["users"][self.uid]; user["evidence"]=[]
+        user["resume_memory"]={"text_excerpt":"搭建知识库检索流程","filename":"synthetic.txt"}
+        self.store.save(state)
+        with patch.object(main,"llm_chat_with_fallback") as model:
+            self.say("[agent_jd_resume]")
+            self.assertEqual(self.current()["next_input"],"jd_text")
+            self.say("确认开始")
+            model.assert_not_called()
+        self.assertNotIn("verify",self.current()["outputs"])
+
+    def test_real_short_jd_with_no_resume_follows_existing_evidence_gate(self):
+        state=self.store.load(); user=state["users"][self.uid]; user["evidence"]=[]; user.pop("resume_memory",None); self.store.save(state)
+        self.plan("针对这个JD改简历：负责客服知识库")
+        self.assertEqual(self.current()["inputs"]["jd_text"],"负责客服知识库")
+        with patch.object(main,"llm_chat_with_fallback") as model:
+            self.say("确认开始")
+            model.assert_not_called()
+        self.assertEqual(self.current()["next_input"],"resume_or_evidence")
+
+    def test_pure_revision_preserves_existing_jd_and_marker_body_accepted(self):
+        self.plan("[agent_jd_resume]\n岗位职责：负责知识库检索")
+        prior=self.current()
+        with patch.object(main,"llm_chat_with_fallback") as model:
+            for message in ("改一下","按这个JD改简历"):
+                self.say(message)
+                self.assertEqual(self.current()["id"],prior["id"])
+                self.assertEqual(self.current()["inputs"]["jd_text"],prior["inputs"]["jd_text"])
+            self.say("改成：岗位职责：负责客服产品设计")
+            self.assertEqual(self.current()["id"],prior["id"])
+            self.assertEqual(self.current()["status"],"awaiting_confirmation")
+            self.assertIn("客服产品设计",self.current()["inputs"]["jd_text"])
+            self.assertFalse(self.current()["outputs"])
+            model.assert_not_called()
+
+    def test_old_approved_bad_jd_direct_run_cannot_skip_context_guard(self):
+        self.plan("针对这个JD改简历：要求掌握知识库检索")
+        state=self.store.load(); user=state["users"][self.uid]; task=user["agent_tasks"][0]
+        task["inputs"]["jd_text"]="按这个JD改简历"; task["inputs"].pop("jd_body_supplied",None)
+        task["status"]="approved"; task["approved_at"]=main.now_iso()
+        task["outputs"]={"context":{"jd_characters":8},"analyze":{"resume_bullets":[{"text":"旧坏草稿","evidence_ids":["ev"]}]},
+            "verify":{"resume_bullets":[{"text":"旧坏草稿","evidence_ids":["ev"]}]}}
+        for step in task["steps"][:3]: step["status"]="completed"
+        self.assertEqual(main.safe_task_outputs(task),{})
+        self.store.save(state)
+        with patch.object(main,"llm_chat_with_fallback") as model:
+            result=asyncio.run(main.run_agent_task(task["id"],main.AgentTaskRunRequest(user_id=self.uid)))
+            model.assert_not_called()
+        saved=self.current()
+        self.assertEqual(saved["status"],"awaiting_input")
+        self.assertEqual(saved["next_input"],"jd_text")
+        self.assertFalse(saved["outputs"])
+        self.assertNotIn("approved_at",saved)
+        self.assertNotIn("旧坏草稿",str(result))
+
+    def test_unrelated_career_chat_not_consumed_as_jd_material(self):
+        with patch.object(main,"llm_chat_with_fallback",return_value=json.dumps({"response":"可以先明确面试目标","intent":"interview_preparation","next_action":"练习项目复盘","used_memory_keys":[],"memory_updates":[],"profile_update":{},"progress_suggestion":None})) as model:
+            self.say("按这个JD改简历")
+            task=self.current()
+            self.say("我负责知识库，但是想转运营，该怎么准备面试？")
+        self.assertEqual(self.current()["id"],task["id"])
+        self.assertEqual(self.current()["status"],"awaiting_input")
+        self.assertEqual(self.current()["inputs"]["jd_text"],"")
+        self.assertGreaterEqual(model.call_count,1)
+
+    def test_jd_plain_body_requires_explicit_job_evidence(self):
+        for text in ("我负责知识库但想转运营", "面试应该怎么准备？", "我有三年设计经验",
+                     "你能帮我确认职责吗？", "AI产品经理", "https://example.invalid/job",
+                     "按JD改简历", "岗位职责：", "[agent_jd_resume]", "没有提供JD",
+                     "[agent_jd_resume] 请帮我优化简历，突出产品设计能力",
+                     "针对这个JD改简历：请优化一下，不要编造",
+                     "[agent_jd_resume] 按这个JD改简历", "[agent_jd_resume] 客服知识库",
+                     "[agent_jd_resume] 希望你帮我设计一个更好的简历",
+                     "[agent_jd_resume] 我负责知识库，有三年经验", "[agent_jd_resume] 互联网公司", "任职要求：https://example.invalid/job", "岗位职责：暂无",
+                     "[agent_jd_resume] 请给我建议", "针对这个JD改简历：我想先聊聊职业规划"):
+            with self.subTest(text=text):
+                self.assertFalse(main._extract_task_jd(text,allow_plain=True))
+        for text in ("负责知识库检索流程", "任职要求：掌握Python",
+                     "AI产品经理\n岗位职责：负责知识库", "[agent_jd_resume] 负责客服知识库",
+                     "针对这个JD改简历：负责客服知识库", "JD要求：SQL", "[agent_jd_resume] 任职要求：SQL", "[agent_jd_resume] 本科及以上", "3年以上产品经验"):
+            with self.subTest(text=text):
+                self.assertTrue(main._extract_task_jd(text,allow_plain=True))
+
     def test_resume_repair_and_rejected_text_not_exposed(self):
         self.plan("针对这个JD改简历：要求掌握知识库检索")
         def draft(text):
@@ -333,7 +446,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(self.current()["failure"]["code"], "BUDGET_LIMIT")
 
     def test_independent_reviewer_only_vetoes_and_never_sees_jd(self):
-        self.plan("针对这个JD改简历：机密职位说明")
+        self.plan("针对这个JD改简历：机密职位说明，负责知识库检索")
         draft = {"resume_bullets":[{"text":"负责搭建知识库检索流程", "evidence_ids":["ev"]},
                                    {"text":"搭建知识库检索流程", "evidence_ids":["ev"]}]}
         with patch.object(main, "llm_chat_with_fallback", side_effect=[
@@ -355,7 +468,7 @@ class HarnessTests(unittest.TestCase):
                     dict(id="ev-private", title="未引用秘密项目", action="无关隐私事实")]
         state["users"][self.uid]["evidence"] = evidence
         self.store.save(state)
-        self.plan("针对这个JD改简历：机密职位说明，客服机器人")
+        self.plan("针对这个JD改简历：机密职位说明，负责客服机器人")
         claims = [dict(text="后台接口使用 Java 搭建客服机器人", evidence_ids=["ev-py"]),
                   dict(text="另一项目使用 Go 搭建客服机器人", evidence_ids=["ev-other"]),
                   dict(text="后台接口使用 Python 搭建客服机器人", evidence_ids=["ev-py"])]
@@ -384,7 +497,7 @@ class HarnessTests(unittest.TestCase):
         self.assertNotIn("假证据", str(reply))
 
     def test_reviewer_vetoes_all_claims_without_public_draft(self):
-        self.plan("针对这个JD改简历：客服知识库")
+        self.plan("针对这个JD改简历：负责客服知识库")
         raw = "搭建知识库检索流程，使用 Java"
         draft = json.dumps({"resume_bullets":[{"text":raw,"evidence_ids":["ev"]}]})
         with patch.object(main, "llm_chat_with_fallback", side_effect=[draft, '{"keep":[]}']) as model:
@@ -463,7 +576,7 @@ class HarnessTests(unittest.TestCase):
 
     def test_http_session_required_and_workspace_redaction(self):
         from fastapi.testclient import TestClient
-        self.plan("针对这个JD改简历：不回传的岗位描述")
+        self.plan("针对这个JD改简历：不回传的岗位描述，负责知识库检索")
         task = self.current()
         state = self.store.load()
         user = state["users"][self.uid]
