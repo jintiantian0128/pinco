@@ -140,3 +140,94 @@ def business(state):
             'applications':counts(applications,'status',APPLICATION_STATUS),
             'bookings':counts(bookings,'status_code',BOOKING_STATUS),
             'reports':counts(reports,'status',REPORT_STATUS)}
+
+
+# Only fixed labels and the first server timestamp for each milestone survive.
+PILOT_CHANNELS = ('xhs', 'woshipm', 'wechat', 'referral', 'unknown')
+MILESTONES = ('entered', 'started', 'completed', 'feedback', 'saved')
+
+
+def pilot_entry(user, platform, client_env, source, at):
+    eligible = (platform == 'weapp' and client_env == 'release'
+                and user['profile'].get('wechat_bound') is True)
+    path = user.get('pilot_path')
+    if eligible and not isinstance(path, dict):
+        path = user['pilot_path'] = {'entered': at, 'channel': enum(source, PILOT_CHANNELS)}
+    if isinstance(path, dict):
+        path['active'] = eligible
+
+
+def pilot_step(user, step, at, kind=None, created=None):
+    path = user.get('pilot_path')
+    if not isinstance(path, dict) or path.get('active') is not True:
+        return
+    if step in ('started', 'completed'):
+        if kind not in (*TASK_TYPES, 'interview'):
+            return
+        # All three timestamps are produced by the server in UTC.
+        if not isinstance(created, str) or not isinstance(path.get('entered'), str) or not path['entered'] <= created <= at:
+            return
+        path.setdefault('started', created)
+        if step == 'completed' and 'completed' not in path:
+            path.update(completed=at, first_task=kind)
+    elif step == 'saved' or (step == 'feedback' and 'completed' in path):
+        path.setdefault(step, at)
+
+
+def pilot_task(user, task):
+    if task.get('status') in ('cancelled', 'superseded'):
+        return
+    met = task.get('status') == 'completed' and task.get('outcome') == 'met'
+    pilot_step(user, 'completed' if met else 'started', task.get('updated_at'),
+               task.get('type'), task.get('created_at'))
+
+
+def pilot_summary(state, now):
+    def empty():
+        return dict.fromkeys(MILESTONES, 0)
+
+    channels = {name: empty() for name in PILOT_CHANNELS}
+    total, today = empty(), empty()
+    today_sh = day(now.isoformat(), now)
+    goals = dict.fromkeys((*TASK_TYPES, 'interview'), 0)
+    searches = dict.fromkeys(('met', 'partial', 'no_results', 'failed', 'unknown'), 0)
+    for user in state['users'].values():
+        path = user.get('pilot_path')
+        if not isinstance(path, dict) or (user.get('profile') or {}).get('wechat_bound') is not True:
+            continue
+        start = stamp(path.get('entered'), now)
+        if not start:
+            continue
+        source = channels[enum(path.get('channel'), PILOT_CHANNELS)]
+        prev = start
+        for step in MILESTONES:
+            moment = stamp(path.get(step), now)
+            if step == 'saved':
+                prev = start
+            if not moment or not prev or moment < prev:
+                prev = None
+                continue
+            if step == 'completed':
+                kind = path.get('first_task')
+                if kind not in (*TASK_TYPES, 'interview'):
+                    prev = None
+                    continue
+                goals[kind] += 1
+            prev = moment
+            total[step] += 1
+            source[step] += 1
+            today[step] += int(day(path[step], now) == today_sh)
+        for task in rows(user, 'agent_tasks') or []:
+            created, updated = stamp(task.get('created_at'), now), stamp(task.get('updated_at'), now)
+            if (task.get('type') != 'job_recommendation' or not created or created < start
+                    or not updated or updated < max(created, now - timedelta(days=7))):
+                continue
+            status = task.get('status')
+            if status in ('failed', 'no_results'):
+                searches[status] += 1
+            elif status == 'completed':
+                searches[enum(task.get('outcome'), ('met', 'partial'))] += 1
+    for group in [total, *channels.values()]:
+        group['rate'] = group['completed'] / group['entered'] if group['entered'] else None
+    return {'day': today_sh, 'total': total, 'today': today, 'channels': channels,
+            'first_task': goals, 'recommendations_7d': searches}
