@@ -29,14 +29,16 @@ const deferred = () => {
   return { promise, resolve }
 }
 
-function harness({ bootstrap, reply, request, stored = new Map(), clock = Date } = {}) {
+function harness({ bootstrap, reply, request, search, stored = new Map(), clock = Date } = {}) {
   const chatCalls = []
   const apiCalls = []
+  const logs = [], toasts = []
   const taro = {
     getStorageSync: (key) => stored.get(key),
     setStorageSync: (key, value) => stored.set(key, value),
     removeStorageSync: (key) => stored.delete(key),
-    showToast() {},
+    showToast(value) { toasts.push(value) },
+    showLoading() {}, hideLoading() {},
   }
   const modules = {
     zustand: { create: (init) => {
@@ -47,7 +49,7 @@ function harness({ bootstrap, reply, request, stored = new Map(), clock = Date }
       return { getState, setState }
     } },
     '@tarojs/taro': taro,
-    '@/services/pinco': {},
+    '@/services/pinco': { searchJobsByPlatform: search },
     '@/utils/format': { buildConversationTitle: () => 'Pinco 对话' },
     '@/utils/session': {},
     '@/utils/wechat': { getMiniappRuntimeInfo: () => ({}) },
@@ -68,7 +70,7 @@ function harness({ bootstrap, reply, request, stored = new Map(), clock = Date }
   const exports = {}
   vm.runInNewContext(storeCode, {
     exports, require: (id) => { assert.ok(id in modules, id); return modules[id] },
-    console: { info() {}, warn() {}, error() {} }, setTimeout, clearTimeout,
+    console: { info: (...x) => logs.push(x), warn: (...x) => logs.push(x), error: (...x) => logs.push(x) }, setTimeout, clearTimeout,
     Date: clock,
     process: { env: { TARO_ENV: 'weapp' } },
   })
@@ -78,7 +80,7 @@ function harness({ bootstrap, reply, request, stored = new Map(), clock = Date }
     await bootstrap?.promise
     store.setState({ userProfile: user })
   } })
-  return { ...store, chatCalls, apiCalls, stored }
+  return { ...store, chatCalls, apiCalls, stored, logs, toasts }
 }
 
 function composer(store, initialValue = store.getState().composerDrafts[store.getState().conversationId]?.value || '') {
@@ -532,4 +534,13 @@ test('bootstrap recovers from a timeout on the same device without replaying cha
   await p
   assert.equal(h.state().serviceHealth.online,true)
   assert.equal(h.creates.length,0)
+})
+
+
+test('legacy search action reports safe static error without logging returned validation text',async()=>{
+ const sentinel='SYNTHETIC_PRIVATE_STORE_INPUT'
+ const h=harness({search:async()=>{throw Object.assign(Error(sentinel),{statusCode:422})}})
+ const result=await h.getState().searchJobs('AI产品','上海')
+ assert.equal(result.ok,false);assert.equal(result.errorMessage,'搜索失败，请稍后重试')
+ assert.doesNotMatch(JSON.stringify(h.logs),new RegExp(sentinel));assert.doesNotMatch(JSON.stringify(h.toasts),new RegExp(sentinel))
 })

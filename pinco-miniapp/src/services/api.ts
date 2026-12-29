@@ -64,13 +64,39 @@ export const setApiSessionRecoveryHandler = (handler: ApiSessionRecoveryHandler 
 class ApiResponseError extends Error {
   statusCode: number
   code: string
+  searchTraceId?: string
 
-  constructor(message: string, statusCode: number, code = '') {
+  constructor(message: string, statusCode: number, code = '', searchTraceId?: string) {
     super(message)
     this.name = 'ApiResponseError'
     this.statusCode = statusCode
     this.code = code
+    this.searchTraceId = searchTraceId
   }
+}
+
+const validJobSearchTrace = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.length === 32 && /^[0-9a-f]{32}$/.test(value) ? value : undefined
+const searchResponseTrace = (response: { header?: unknown; headers?: unknown }): string | undefined => {
+  const values: unknown[] = []
+  for (const headers of [response.header, response.headers]) {
+    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) continue
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === 'x-pinco-search-trace') values.push((headers as Record<string, unknown>)[key])
+    }
+  }
+  if (!values.length || values.some(value => !validJobSearchTrace(value) || value !== values[0])) return undefined
+  return validJobSearchTrace(values[0])
+}
+export const getJobSearchErrorTrace = (error: unknown): string | undefined =>
+  error instanceof ApiResponseError ? validJobSearchTrace(error.searchTraceId) : undefined
+const searchHttpStatus = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined
+const logSearchResponse = (transport: 'cloud' | 'http', response: { statusCode?: unknown; header?: unknown; headers?: unknown }) => {
+  const status = searchHttpStatus(response.statusCode), trace = searchResponseTrace(response)
+  const metadata = { transport, status, ...(trace ? { trace_id: trace } : {}) }
+  if (status !== undefined && status >= 400) console.warn('[JobSearch] response', metadata)
+  else console.info('[JobSearch] response', metadata)
 }
 
 const getErrorMessage = (data: any, fallback: string) => {
@@ -220,7 +246,7 @@ const apiRequestInternal = async <T>(
   const useCallContainer = canUseCallContainer() && !preferPublicHttps && (!singleShotLongPost || requireCallContainer)
 
   if (useCallContainer) {
-    console.info('[API] callContainer', method, path, 'env=', CLOUD_ENV, 'service=', CLOUD_SERVICE)
+    if (!isJobSearch) console.info('[API] callContainer', method, path, 'env=', CLOUD_ENV, 'service=', CLOUD_SERVICE)
     try {
       // CloudRun can take >20s to scale up from idle (observed in production).
       // Keep ordinary API calls bounded, but allow durable chat-task requests
@@ -248,10 +274,11 @@ const apiRequestInternal = async <T>(
         if (callContainerTimeout) clearTimeout(callContainerTimeout)
       })
 
+      if (isJobSearch) logSearchResponse('cloud', res)
       if (res.statusCode >= 400) {
-        console.error('[API] callContainer failed', path, res)
+        if (!isJobSearch) console.error('[API] callContainer failed', path, res)
         if (res.statusCode === 401 && allowSessionRecovery && path !== '/api/v1/miniapp/bootstrap') {
-          console.warn('[API] session expired, recovering once', path)
+          if (!isJobSearch) console.warn('[API] session expired, recovering once', path)
           const recovery = await recoverApiSession().catch(error => {
             if (identityBoundUserId) throw new ApiResponseError('身份恢复失败，请重新进入页面', 401, 'IDENTITY_CHANGED')
             throw error
@@ -262,9 +289,9 @@ const apiRequestInternal = async <T>(
           const retry = identityBoundUserId ? { path, data } : remapRecoveredIdentity(path, data, recovery)
           return apiRequestInternal<T>(retry.path, method, retry.data, false, preferPublicHttps, requireCallContainer, identityBoundUserId)
         }
-        throw new ApiResponseError(getErrorMessage(res.data, '服务暂时不可用'), res.statusCode, getErrorCode(res.data))
+        throw new ApiResponseError(getErrorMessage(res.data, '服务暂时不可用'), res.statusCode, getErrorCode(res.data), isJobSearch ? searchResponseTrace(res) : undefined)
       }
-      console.info('[API] callContainer success', path, 'status=', res.statusCode)
+      if (!isJobSearch) console.info('[API] callContainer success', path, 'status=', res.statusCode)
       return res.data as T
     } catch (callErr: any) {
       // 后端已经明确返回了业务错误（如 ASR 未配置），公网重试只会重复提交。
@@ -276,16 +303,17 @@ const apiRequestInternal = async <T>(
       if (path === '/api/v1/miniapp/bootstrap' && data?.code) throw callErr
       // A timed-out read-only search can still be executing upstream. Do not
       // automatically start a second provider fan-out on a different transport.
+      if (isJobSearch) console.warn('[JobSearch] transport_failure', { transport: 'cloud' })
       if (isJobSearch) throw callErr
       console.warn('[API] callContainer exception, will try Taro.request', path, callErr?.errMsg || callErr?.message || callErr)
     }
   }
 
-  console.info('[API] Taro.request', method, path, 'useCallContainer=', useCallContainer, 'NODE_ENV=', process.env.NODE_ENV)
+  if (!isJobSearch) console.info('[API] Taro.request', method, path, 'useCallContainer=', useCallContainer, 'NODE_ENV=', process.env.NODE_ENV)
 
   // H5 / 其他环境 / callContainer失败回退：使用普通 HTTP 请求
   const baseUrl = getApiBaseUrl()
-  console.info('[API] request', method, `${baseUrl}${path}`)
+  if (!isJobSearch) console.info('[API] request', method, `${baseUrl}${path}`)
   const response = await Taro.request<T>({
     url: `${baseUrl}${path}`,
     method,
@@ -295,11 +323,15 @@ const apiRequestInternal = async <T>(
       'Content-Type': 'application/json',
       ...(apiSessionToken ? { 'X-Pinco-Session': apiSessionToken } : {}),
     }
+  }).catch(error => {
+    if (isJobSearch) console.warn('[JobSearch] transport_failure', { transport: 'http' })
+    throw error
   })
+  if (isJobSearch) logSearchResponse('http', response)
   if (response.statusCode >= 400) {
-    console.error('[API] request failed', path, response)
+    if (!isJobSearch) console.error('[API] request failed', path, response)
     if (response.statusCode === 401 && allowSessionRecovery && path !== '/api/v1/miniapp/bootstrap') {
-      console.warn('[API] session expired, recovering once', path)
+      if (!isJobSearch) console.warn('[API] session expired, recovering once', path)
       const recovery = await recoverApiSession().catch(error => {
         if (identityBoundUserId) throw new ApiResponseError('身份恢复失败，请重新进入页面', 401, 'IDENTITY_CHANGED')
         throw error
@@ -310,7 +342,7 @@ const apiRequestInternal = async <T>(
       const retry = identityBoundUserId ? { path, data } : remapRecoveredIdentity(path, data, recovery)
       return apiRequestInternal<T>(retry.path, method, retry.data, false, preferPublicHttps, requireCallContainer, identityBoundUserId)
     }
-    throw new ApiResponseError(getErrorMessage(response.data, '服务暂时不可用'), response.statusCode, getErrorCode(response.data))
+    throw new ApiResponseError(getErrorMessage(response.data, '服务暂时不可用'), response.statusCode, getErrorCode(response.data), isJobSearch ? searchResponseTrace(response) : undefined)
   }
   return response.data
 }

@@ -6,7 +6,7 @@ import styles from './index.module.scss'
 import { searchJobsByPlatform } from '@/services/pinco'
 import { JobSearchResult, JobPlatform } from '@/types/pinco'
 import { usePincoStore } from '@/store/usePincoStore'
-import { apiRequest } from '@/services/api'
+import { apiRequest, getJobSearchErrorTrace } from '@/services/api'
 import { usePageAnalytics } from '@/hooks/usePageAnalytics'
 
 const PLATFORM_TABS: Array<{ label: string; value: JobPlatform | 'all'; icon: string }> = [
@@ -165,7 +165,8 @@ ${conditions.join('；')}。请先让我确认检索范围，结合真实岗位�
         : resp.query_analysis?.status === 'partial_no_qualified_candidates' || failed > 0 ? 'partial' : '')
     } catch (err) {
       if (requestId !== requestNo.current) return
-      setError('搜索请求失败，' + describeSearchError(err))
+      const trace = getJobSearchErrorTrace(err)
+      setError('搜索请求失败，' + describeSearchError(err) + (trace ? ' 错误参考码：' + trace : ''))
     } finally {
       if (requestId === requestNo.current) setLoading(false)
     }

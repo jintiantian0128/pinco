@@ -1736,8 +1736,13 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       set({ jobSearchResults: verifiedJobs })
       return { ok: true }
     } catch (error) {
-      console.error('[Store] search jobs failed', error)
-      const errorMessage = String((error as any)?.message || (error as any)?.errMsg || '搜索失败，请稍后重试')
+      const { statusCode, errMsg, message } = (error || {}) as { statusCode?: number; errMsg?: string; message?: string }
+      const detail = typeof errMsg === 'string' ? errMsg : typeof message === 'string' ? message : ''
+      const errorMessage = statusCode === 408 || statusCode === 504 || /timeout|timed out|超时/i.test(detail)
+        ? '请求超时，请稍后重试。'
+        : statusCode && statusCode >= 500 ? '岗位搜索服务暂时不可用，请稍后重试。'
+        : /request:fail|network|网络|连接/i.test(detail) ? '网络连接异常，请检查网络后重试。'
+        : '搜索失败，请稍后重试'
       Taro.showToast({ title: errorMessage, icon: 'none' })
       return { ok: false, errorMessage }
     } finally {
