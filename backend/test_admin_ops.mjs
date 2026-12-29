@@ -113,3 +113,48 @@ test('saved reader shows counters without operator controls, then clears them on
   assert.equal(f.visible(),false)
  }finally{f.dom.window.close()}
 })
+
+test('article form previews safely, keeps legacy content on partial edit and protects stale revisions',async()=>{
+ const f=fixture()
+ try{
+  const row={...JSON.parse(readFileSync(new URL('./articles_seed.json',import.meta.url),'utf8'))[0],revision:4,updated_at:'2026-12-28T09:00:00Z'}
+  let written
+  f.routes.set('/api/v1/admin/articles',()=>response(200,{articles:[row]}))
+  f.routes.set('/api/v1/admin/articles/'+row.id,(_,opts)=>{written=JSON.parse(opts.body);return response(409,{detail:'revision 已更新'})})
+  await f.login();await f.tab('articles')
+  const dialog=f.$('articleEditor')
+  dialog.showModal=()=>{dialog.open=true};dialog.close=()=>{dialog.open=false}
+  assert.equal(f.$('articleImport').closest('details').open,false)
+  f.$('articleList').querySelector('button').click()
+  const title=dialog.querySelector('input')
+  title.value='<img src=x>新标题'
+  dialog.querySelector('footer button').click()
+  assert.equal(dialog.querySelector('.articleProof h2').textContent,title.value)
+  assert.equal(dialog.querySelector('img'),null)
+  await dialog.querySelector('footer .primary').onclick()
+  const {revision,updated_at,...original}=row
+  assert.deepEqual(written,{expected_revision:4,article:{...original,title:title.value}})
+  assert.match(dialog.textContent,/其他人修改/)
+  assert.ok(dialog.open)
+ }finally{f.dom.window.close()}
+})
+
+test('expert listing stays separate from applications, filtered by legal name and cleared on logout',async()=>{
+ const f=fixture()
+ try{
+  const path='/api/v1/admin/experts'
+  const item={name:'Example',legal_name:'合成姓名',listed:true,revision:5,id:'fixture'}
+  f.routes.set(path,()=>response(200,{experts:[item,{...item,id:'other',legal_name:'无关'}]}))
+  let written
+  f.routes.set(path+'/fixture/listing',(_,opts)=>{written=JSON.parse(opts.body);return response(200,{listed:false,revision:6})})
+  await f.login();await f.tab('directory')
+  const root=f.$('directory'),search=root.querySelector('input')
+  search.value='合成';search.oninput()
+  assert.equal(root.querySelectorAll('article').length,1)
+  await root.querySelector('button').onclick()
+  assert.deepEqual(written,{listed:false,expected_revision:5})
+  assert.equal(root.querySelector('button').textContent,'上架')
+  await f.$('disconnect').onclick()
+  assert.equal(root.textContent,'')
+ }finally{f.dom.window.close()}
+})

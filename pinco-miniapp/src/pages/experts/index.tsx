@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
 import { Picker, ScrollView, Text, Textarea, View } from '@tarojs/components'
 import Taro, { useDidShow, usePullDownRefresh } from '@tarojs/taro'
 import styles from './index.module.scss'
@@ -35,38 +35,10 @@ const OFFLINE_EXPERT_GUIDES: ExpertProfile[] = [
   },
 ]
 
-const getCachedExperts = (): ExpertProfile[] => {
-  try {
-    const cached = Taro.getStorageSync(EXPERTS_CACHE_KEY)
-    return Array.isArray(cached) ? cached.filter((item) => item && typeof item.id === 'string') : []
-  } catch {
-    return []
-  }
-}
-
-const asNonBookableCachedExperts = (experts: ExpertProfile[]) => experts.map((expert) => ({
-  ...expert,
-  slots: [],
-  verificationStatus: '缓存资料 · 档期需联网确认',
-}))
-
 const ExpertsPage: React.FC = () => {
   usePageAnalytics('experts')
-  const [initialDirectory] = useState(() => {
-    const cached = getCachedExperts()
-    return cached.length > 0
-      ? {
-          experts: asNonBookableCachedExperts(cached),
-          usingOfflineGuides: false,
-          notice: '正在刷新专家资料；为避免时段过期，缓存档期不会用于预约。',
-        }
-      : {
-          experts: OFFLINE_EXPERT_GUIDES,
-          usingOfflineGuides: true,
-          notice: '正在连接专家服务；当前仅展示不可预约的服务方向介绍。',
-        }
-  })
-  const [experts, setExperts] = useState<ExpertProfile[]>(initialDirectory.experts)
+  const generation = useRef(0)
+  const [experts, setExperts] = useState<ExpertProfile[]>(OFFLINE_EXPERT_GUIDES)
   const [selectedExpert, setSelectedExpert] = useState<ExpertProfile | null>(null)
   const [showBookingForm, setShowBookingForm] = useState(false)
   const [slot, setSlot] = useState('')
@@ -75,8 +47,8 @@ const ExpertsPage: React.FC = () => {
   const [loading, setLoading] = useState(false)
   const [expertsLoading, setExpertsLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
-  const [directoryNotice, setDirectoryNotice] = useState(initialDirectory.notice)
-  const [usingOfflineGuides, setUsingOfflineGuides] = useState(initialDirectory.usingOfflineGuides)
+  const [directoryNotice, setDirectoryNotice] = useState('正在连接专家服务，以下仅为服务方向介绍。')
+  const [usingOfflineGuides, setUsingOfflineGuides] = useState(true)
   const [selectedJobId, setSelectedJobId] = useState('')
   const [shareContextWithExpert, setShareContextWithExpert] = useState(false)
   const createBookingOrder = usePincoStore((state) => state.createBookingOrder)
@@ -84,67 +56,50 @@ const ExpertsPage: React.FC = () => {
   const jobProgress = usePincoStore((state) => state.jobProgress)
 
   const loadExperts = async () => {
+    const request = ++generation.current
+    // The old catalogue can contain a person who has since opted out.
+    try { Taro.removeStorageSync(EXPERTS_CACHE_KEY) } catch { /* never read it */ }
     setExpertsLoading(true)
     setLoadError('')
-    setDirectoryNotice(experts.length > 0
-      ? '正在刷新专家资料；缓存档期不会用于预约。'
-      : '正在连接专家服务，请稍候。')
-    // A stalled mini-program network request must not leave the core booking
-    // screen in an endless spinner. Keep the request alive so a late success
-    // can still populate the list, while exposing a retry state to the user.
+    setExperts(OFFLINE_EXPERT_GUIDES)
+    setUsingOfflineGuides(true)
+    setDirectoryNotice('正在刷新专家资料，档期已隐藏。')
+    const offline = (message: string) => {
+      setLoadError(message)
+      setDirectoryNotice('以下仅为服务方向介绍，暂不可预约。请下拉刷新。')
+      setSelectedExpert(null)
+      setShowBookingForm(false)
+    }
     const loadingTimeout = setTimeout(() => {
+      if (request !== generation.current) return
+      offline('连接专家服务超时，请检查网络后重试。')
       setExpertsLoading(false)
-      setLoadError('连接专家服务超时，请检查网络后重试。')
-      if (initialDirectory.usingOfflineGuides) {
-        const cached = getCachedExperts()
-        if (cached.length > 0) {
-          setExperts(asNonBookableCachedExperts(cached))
-          setUsingOfflineGuides(false)
-          setDirectoryNotice('当前显示最近成功加载的专家资料。网络恢复后请刷新；为避免过期，缓存档期已隐藏。')
-        } else {
-          setExperts(OFFLINE_EXPERT_GUIDES)
-          setUsingOfflineGuides(true)
-          setDirectoryNotice('暂时连接不上预约服务，以下仅为服务方向介绍，不代表当前有可预约专家。')
-        }
-      } else {
-        setDirectoryNotice('当前显示缓存的专家资料；档期已隐藏，请联网刷新后再预约。')
-      }
     }, 12000)
     try {
       const result = await fetchExperts()
-      const currentExperts = Array.isArray(result?.experts) ? result.experts : []
-      if (currentExperts.length > 0) {
-        setExperts(currentExperts)
-        setUsingOfflineGuides(false)
-        setDirectoryNotice('')
-        try {
-          Taro.setStorageSync(EXPERTS_CACHE_KEY, currentExperts)
-        } catch (cacheError) {
-          console.warn('[Experts] catalogue cache unavailable', cacheError)
+      if (request !== generation.current) return
+      const current = Array.isArray(result?.experts) ? result.experts : []
+      if (!current.length) {
+        offline('暂时没有可展示的已审核专家。')
+        return
+      }
+      setExperts(current)
+      setUsingOfflineGuides(false)
+      setDirectoryNotice('')
+      setLoadError('')
+      if (selectedExpert) {
+        const updated = current.find(item => item.id === selectedExpert.id)
+        if (!updated) close()
+        else {
+          setSelectedExpert(updated)
+          if (slot && !updated.slots.includes(slot)) setSlot('')
         }
-        setLoadError('')
-      } else {
-        setExperts(OFFLINE_EXPERT_GUIDES)
-        setUsingOfflineGuides(true)
-        setLoadError('暂时没有可展示的已审核专家。')
-        setDirectoryNotice('以下仅为服务方向介绍，不代表当前有可预约专家；档期开放后会在这里显示。')
       }
-    } catch (error) {
-      console.error('[Experts] load failed', error)
-      setLoadError('专家列表暂时加载失败，请下拉或点击重试。')
-      const cached = getCachedExperts()
-      if (cached.length > 0) {
-        setExperts(asNonBookableCachedExperts(cached))
-        setUsingOfflineGuides(false)
-        setDirectoryNotice('当前显示最近成功加载的专家资料。网络恢复后请刷新；为避免过期，缓存档期已隐藏。')
-      } else {
-        setExperts(OFFLINE_EXPERT_GUIDES)
-        setUsingOfflineGuides(true)
-        setDirectoryNotice('暂时连接不上预约服务，以下仅为服务方向介绍，不代表当前有可预约专家。')
-      }
+    } catch {
+      if (request === generation.current) offline('专家列表暂时加载失败，请下拉或点击重试。')
     } finally {
       clearTimeout(loadingTimeout)
-      setExpertsLoading(false)
+      if (request === generation.current) setExpertsLoading(false)
     }
   }
 
@@ -182,6 +137,7 @@ const ExpertsPage: React.FC = () => {
   }
 
   const submitBooking = async () => {
+    if (expertsLoading || usingOfflineGuides) return
     if (!selectedExpert || !slot || !topic.trim()) {
       Taro.showToast({ title: '请选择时段并填写想解决的问题', icon: 'none' })
       return
@@ -210,7 +166,7 @@ const ExpertsPage: React.FC = () => {
         showCancel: false,
       })
     } catch (error: any) {
-      console.error('[Experts] booking failed', error)
+      if (error?.message?.includes('已下架')) { close(); void loadExperts() }
       Taro.showToast({ title: error?.message || '提交失败或时段已变化，请刷新重试', icon: 'none' })
     } finally {
       setLoading(false)
@@ -289,7 +245,7 @@ const ExpertsPage: React.FC = () => {
         </View>
       ))}
 
-      {selectedExpert && !showBookingForm && (
+      {!expertsLoading && selectedExpert && !showBookingForm && (
         <View className={styles.detailOverlay} onClick={close}>
           <ScrollView className={styles.detailPanel} scrollY onClick={(event) => event.stopPropagation()}>
             <View className={styles.detailHeader}>
@@ -333,7 +289,7 @@ const ExpertsPage: React.FC = () => {
         </View>
       )}
 
-      {selectedExpert && showBookingForm && (
+      {!expertsLoading && selectedExpert && showBookingForm && (
         <View className={styles.detailOverlay} onClick={close}>
           <ScrollView className={styles.detailPanel} scrollY onClick={(event) => event.stopPropagation()}>
             <View className={styles.detailHeader}>

@@ -22,6 +22,26 @@
     .skill summary{cursor:pointer;font-weight:650}.skill textarea{width:100%;font:inherit;line-height:1.6;margin:14px 0;padding:10px;border-radius:10px;border:1px solid #ccc;resize:vertical}
     .skill li{font-size:14px;line-height:1.85}.skill ol{padding-left:20px}#skills h3{margin:22px 0 10px}#skills .meta{line-height:1.7}
   .navGroup{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:4px 8px;border:1px solid var(--line);border-radius:14px;background:var(--paper)}.navGroup>span{font-size:12px;color:var(--muted);font-weight:700;margin-right:2px}.navGroup .tab{padding:9px 11px} .metricCard .btn{margin-top:10px;align-self:flex-start}
+    .catalogRow,.catalogTools{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+    .catalogRow>div:first-child{min-width:0;overflow-wrap:anywhere;flex:1 1 270px}
+    .catalogRow h3{margin:9px 0 3px;line-height:1.45}.catalogRow .chip{margin-right:8px}
+    .catalogRow .actions,.editorBlock .actions{margin:0;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .catalogTools .token{width:auto;min-width:0;font:inherit}.catalogTools input.token{flex:1 1 220px}
+    #articles details{margin:16px 0}#articles summary{font-size:14px;color:var(--muted);cursor:pointer;margin-bottom:10px}
+    #articleList,#directory .list{margin-top:14px;grid-template-columns:minmax(0,1fr)}
+    #articleEditor{border:0;border-radius:20px;padding:0;width:min(800px,96vw);max-height:94dvh;color:var(--ink);box-shadow:var(--shadow)}
+    #articleEditor[open]{display:flex;flex-direction:column}#articleEditor::backdrop{background:#21163a66}
+    #articleEditor header,#articleEditor footer{padding:14px 22px;border-bottom:1px solid var(--line);gap:8px}
+    #articleEditor footer{border-top:1px solid var(--line)}#articleEditor .notice:empty{display:none}
+    #articleEditor footer .actions{margin-left:auto}.editorBody{overflow:auto;padding:18px 24px;overscroll-behavior:contain}
+    .editorBody label{display:block;font-size:14px;font-weight:600;margin-bottom:14px}
+    .editorBody .token{display:block;margin-top:6px;line-height:1.65;font-size:16px;font-weight:400;background:#fff;resize:vertical}
+    .editorPair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    .editorBlock{background:var(--wash);border-radius:16px;padding:16px;margin:14px 0}
+    .editorBlock .actions{margin-bottom:14px}.editorBlock strong{margin-right:auto}.editorBlock .btn{padding:8px 10px;font-size:13px}
+    .articleProof{white-space:pre-wrap;line-height:1.85;overflow-wrap:anywhere;max-width:540px;margin:auto}
+    .articleProof blockquote{margin:18px 0;padding:16px;border-left:3px solid var(--purple);background:var(--wash)}
+    @media(max-width:540px){.editorPair{display:block}.editorBody{padding:14px}.catalogTools{gap:8px}.catalogTools .token{padding:10px}#articleEditor footer{padding:10px}.catalogRow .btn{padding:10px 12px}}
   </style>
 </head>
 <body>
@@ -55,7 +75,7 @@
       <nav class="tabs" aria-label="工作台栏目">
         <div class="navGroup"><span>运营</span><button class="tab active" data-tab="overview">运营总览</button><button class="tab" data-tab="users">用户运营</button><button class="tab" data-tab="metrics">PMF 数据</button><button class="tab" data-tab="events">用户行为</button></div>
         <div class="navGroup"><span>岗位与学社</span><button class="tab" data-tab="market">岗位管理</button><button class="tab" data-tab="articles">学社文章</button><button class="tab" data-tab="reports">内容治理</button></div>
-        <div class="navGroup"><span>专家与服务</span><button class="tab" data-tab="experts">专家审核</button><button class="tab" data-tab="notifications">预约通知</button></div>
+        <div class="navGroup"><span>专家与服务</span><button class="tab" data-tab="directory">专家管理</button><button class="tab" data-tab="experts">专家审核</button><button class="tab" data-tab="notifications">预约通知</button></div>
         <div class="navGroup"><span>系统与质量</span><button class="tab" data-tab="skills">职业技能与任务</button><button class="tab" data-tab="system">系统与模型</button></div>
       </nav>
       <section class="panel">
@@ -66,6 +86,7 @@
           <div class="jobLine"><select id="userStage" class="token" aria-label="运营阶段"></select><select id="userStatus" class="token" aria-label="最近任务状态"></select><label>注册起日<input id="userFrom" type="date"></label><label>注册止日<input id="userTo" type="date"></label><button id="userSearch" class="btn primary">查询</button></div>
           <p id="userNote" role="status"></p><div id="userList" class="list"></div><div class="actions"><button id="userPrev" class="btn ghost">上一页</button><button id="userNext" class="btn ghost">下一页</button></div>
         </div>
+        <div id="directory" class="hidden"></div>
         <div id="experts" class="list hidden"></div>
         <div id="market" class="hidden">
           <div class="jobLine">
@@ -81,9 +102,16 @@
           <div id="jobNote" role="status"></div><div id="jobsList" class="list"></div>
         </div>
         <div id="articles" class="hidden">
-          <p class="meta">官方精选文章，独立于用户投稿；先预览新增批次，已有同 ID 不覆盖。编辑及上下架使用当前 revision。</p>
-          <textarea id="articleImport" class="token" rows="7" placeholder="粘贴官方文章 JSON 数组（可从现有文章的编辑卡片参考格式）"></textarea>
+          <div class="catalogTools">
+            <input type="search" id="articleSearch" class="token" placeholder="搜索标题、分类或副标题" aria-label="搜索文章">
+            <select class="token" id="articleState" aria-label="文章状态"><option value="">全部状态</option><option value="published">已上架</option><option value="draft">草稿</option><option value="hidden">已下架</option></select>
+            <span id="articleCount" class="meta"></span><button id="newArticle" class="btn primary">新建文章</button>
+          </div>
+          <dialog id="articleEditor" aria-label="学社文章编辑器"></dialog>
+          <details><summary>批量导入（高级）</summary>
+          <textarea id="articleImport" class="token" rows="7" placeholder="粘贴官方文章 JSON 数组，先预览再导入，已有文章不会被覆盖"></textarea>
           <div class="actions"><button id="articlePreview" class="btn ghost">预览批次</button><button id="articlePublish" class="btn primary" disabled>确认导入</button></div>
+          </details>
           <div id="articleNote" role="status"></div><div id="articleList" class="list"></div>
         </div>
         <div id="reports" class="list hidden"></div>
@@ -127,6 +155,11 @@
             $('reportCount').textContent=ops?.business?.reports?.pending??'—';
             const items=r?.items||[];$('health').textContent=!h||!r?'暂不可用':h.status==='online'&&items.find(x=>x.key==='model_service')?.ready&&items.find(x=>x.key==='durable_state')?.ready?'正常':'需检查';
             if(responses.some(x=>x.status==='rejected')||!ops?.users||!ops?.business||!ops?.market||!ops?.articles)setNotice('部分统计暂不可用，可刷新重试。','bad');else setNotice('已读取运营总览。','ok');return;
+          }
+          if(tab==='directory'){
+            const data=await api('/api/v1/admin/experts');
+            if(!current())return;
+            renderDirectory(data.experts,current);
           }
           if(tab==='experts'){const data=await api('/api/v1/admin/expert-applications');if(!current())return;const pending=(data.applications||[]).filter(x=>x.status==='pending'||x.status==='changes_requested');$('expertCount').textContent=pending.length;renderExperts(pending)}
           if(tab==='reports'){const data=await api('/api/v1/admin/community/reports');if(!current())return;const pending=(data.reports||[]).filter(x=>x.status==='pending');$('reportCount').textContent=pending.length;renderReports(pending)}
@@ -352,18 +385,176 @@
       const articleNote=(value,bad=false)=>{const el=$('articleNote');el.textContent=value;el.className='notice '+(bad?'bad':'ok')};
       const invalidateArticlePreview=()=>{articlePreviewText=null;$('articlePublish').disabled=true};
       $('articleImport').oninput=invalidateArticlePreview;
+      function renderDirectory(items,current){
+        const root=$('directory'),search=text('input','','token'),list=text('div','','list');
+        search.type='search';search.placeholder='按展示名、实名或服务搜索';search.setAttribute('aria-label',search.placeholder);
+        const tip=text('p','下架后，用户无法新预约。已有预约和专家工作台不受影响。','meta');
+        root.replaceChildren(search,tip,list);
+        function draw(){
+          const query=search.value.trim().toLowerCase();
+          list.replaceChildren();
+          for(const item of items){
+            if(![item.name,item.legal_name,item.title,item.service_name].join(' ').toLowerCase().includes(query))continue;
+            const card=text('article','','card catalogRow'),info=text('div');
+            info.append(text('span',item.listed?'已上架':'已下架','chip '+(item.listed?'success':'ghost')),
+              text('h3',item.name),text('div',[item.title,item.service_name].filter(Boolean).join(' · '),'meta'));
+            if(item.legal_name)info.append(text('div','实名（仅管理员可见） '+item.legal_name,'meta'));
+            const action=item.listed?'下架':'上架';
+            const toggle=jobButton(action,item.listed?'danger':'primary',async()=>{
+              if(!confirm('确认'+action+'「'+item.name+'」？'+(item.listed?'将停止接受新预约，已约服务保留。':'将向小程序用户展示并开放可用档期。')))return;
+              item.busy=true;toggle.disabled=true;
+              try{
+                const result=await api('/api/v1/admin/experts/'+encodeURIComponent(item.id)+'/listing',
+                  {method:'PUT',body:JSON.stringify({listed:!item.listed,expected_revision:item.revision})});
+                if(!current())return;
+                item.listed=result.listed;item.revision=result.revision;
+                tip.textContent=item.name+' 已'+action;tip.className='notice ok';
+              }catch(e){if(current()){tip.textContent=e.message;tip.className='notice bad'}}
+              finally{item.busy=false;if(current())draw()}
+            });
+            toggle.disabled=!!item.busy;card.append(info,toggle);list.append(card);
+          }
+          if(!list.childElementCount)list.append(text('p',items.length?'没有匹配的专家':'暂无已通过审核的专家','empty'));
+        }
+        search.oninput=draw;draw();
+      }
+
+      const labels={published:'已上架',hidden:'已下架',draft:'草稿'};
+      let catalog=[];
+      function drawArticles(){
+        const q=$('articleSearch').value.trim().toLowerCase(),filter=$('articleState').value;
+        const rows=catalog.filter(x=>(!filter||filter===x.status)&&[x.title,x.category,x.subtitle].join(' ').toLowerCase().includes(q));
+        $('articleCount').textContent=rows.length+' 篇';
+        $('articleList').replaceChildren(...(rows.length?rows.map(articleCard):[text('div','暂无符合条件的文章','empty')]));
+      }
+      $('articleSearch').oninput=$('articleState').onchange=drawArticles;
       async function loadArticles(){
-        const req=++articleRequest,root=$('articleList');root.replaceChildren(text('p','读取文章…','empty'));
-        try{const data=await api(articlePath);if(req!==articleRequest||!adminToken)return;root.replaceChildren(...data.articles.map(articleCard));if(!data.articles.length)root.append(text('p','尚未导入官方文章。','empty'))}catch(e){if(req===articleRequest&&adminToken)root.replaceChildren(text('p',e.message,'notice bad'))}
+        const req=++articleRequest,root=$('articleList');catalog=[];root.replaceChildren(text('p','读取文章…','empty'));
+        try{
+          const data=await api(articlePath);if(req!==articleRequest||!adminToken)return;
+          catalog=data.articles;drawArticles();
+        }catch(e){if(req===articleRequest&&adminToken)root.replaceChildren(text('p',e.message,'notice bad'))}
+      }
+      async function saveArticle(article,revision){
+        if(revision)return api(articlePath+'/'+encodeURIComponent(article.id),{method:'PUT',body:JSON.stringify({article,expected_revision:revision})});
+        return api(articlePath+'/import',{method:'POST',body:JSON.stringify({articles:[article],preview:false})});
       }
       function articleCard(row){
-        const card=text('article','','card'),{revision,updated_at,...draft}=row;
-        card.append(text('h3',row.title),text('p',row.id+' · '+row.status+' · revision '+revision+' · '+updated_at,'meta'));
-        const details=text('div','','hidden'),box=text('textarea');box.rows=12;box.className='token';box.value=JSON.stringify(draft,null,2);
-        const editor=jobButton('编辑 / 状态','ghost',()=>details.classList.toggle('hidden'));
-        const save=jobButton('保存（含上下架）','primary',async()=>{
-          try{const article=JSON.parse(box.value);if(!confirm('确认保存 '+row.id+'，目标状态：'+article.status+'？'))return;save.disabled=true;await api(articlePath+'/'+encodeURIComponent(row.id),{method:'PUT',body:JSON.stringify({article,expected_revision:revision})});if(!adminToken)return;articleNote('保存成功');await loadArticles()}catch(e){if(adminToken)articleNote(e.message,true);save.disabled=false}
-        });details.append(box,text('p','status: draft / published / hidden。隐藏后不会由批量导入恢复。','meta'),save);card.append(editor,details);return card;
+        const {updated_at,revision,...article}=row;
+        const card=text('article','','card catalogRow'),info=text('div'),actions=text('div','','actions');
+        const date=new Date(updated_at).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai'});
+        info.append(text('span',labels[row.status],'chip '+(row.status==='published'?'success':'ghost')),
+          text('span',row.category+' · '+date+' 更新','meta'),text('h3',row.title));
+        const online=row.status==='published',action=online?'下架':'上架';
+        const toggle=jobButton(action,online?'danger':'success',async()=>{
+          if(!confirm('确认'+action+'《'+row.title+'》？'))return;
+          toggle.disabled=true;const req=articleRequest;
+          try{
+            await saveArticle({...article,status:online?'hidden':'published'},revision);
+            if(req===articleRequest){articleNote('已'+action+'《'+row.title+'》');await loadArticles()}
+          }catch(e){if(req===articleRequest)articleNote(e.message,true)}
+          finally{toggle.disabled=false}
+        });
+        actions.append(jobButton('编辑','ghost',()=>editArticle(article,revision)),toggle);
+        card.append(info,actions);return card;
+      }
+      $('newArticle').onclick=()=>editArticle({id:'post-'+crypto.randomUUID(),category:'',reads:'Pinco 学社',status:'draft',content:[],sections:[]});
+      function editArticle(source,revision){
+        const dialog=$('articleEditor'),main=text('div','','editorBody'),preview=text('article','','articleProof hidden');
+        const header=text('header','','catalogRow'),footer=text('footer','','catalogRow'),error=text('div','','notice bad');
+        const form=text('form'),fields={},sections=text('div'),paragraphs=text('div');
+        let dirty=false,busy=false;
+        const leave=()=>{if(!busy&&(!dirty||confirm('放弃尚未保存的修改？'))){dialog.close();dialog.replaceChildren()}};
+        dialog.oncancel=e=>{e.preventDefault();leave()};
+        header.append(text('h2',revision?'编辑文章':'新建文章'),jobButton('取消','ghost',leave));
+        form.oninput=()=>{dirty=true};form.onsubmit=e=>e.preventDefault();
+        function field(root,label,value,max,lines=0,required=true){
+          const wrap=text('label',label),input=text(lines?'textarea':'input','','token');
+          input.value=value||'';input.maxLength=max;input.required=required;
+          if(lines)input.rows=lines;
+          input.oninput=()=>input.setCustomValidity('');
+          wrap.append(input);root.append(wrap);return input;
+        }
+        fields.title=field(form,'标题',source.title,200);
+        const pair=text('div','','editorPair');form.append(pair);
+        fields.category=field(pair,'分类',source.category,80);
+        fields.reads=field(pair,'署名或栏目标签',source.reads,100);
+        fields.subtitle=field(form,'副标题',source.subtitle,500,2);
+        fields.highlight=field(form,'核心观点',source.highlight,1000,3);
+        function block(root,name){
+          const box=text('section','','editorBlock'),nav=text('div','','actions');
+          const move=up=>{
+            const other=up?box.previousElementSibling:box.nextElementSibling;
+            if(!other)return;
+            if(up)root.insertBefore(box,other);else root.insertBefore(other,box);
+            dirty=true;
+          };
+          nav.append(text('strong',name),jobButton('上移','ghost',()=>move(true)),jobButton('下移','ghost',()=>move(false)),
+            jobButton('移除','danger',()=>{if(confirm('移除这一'+name+'？')){box.remove();dirty=true}}));
+          box.append(nav);root.append(box);return box;
+        }
+        function addSection(s={}){
+          const box=block(sections,'章节'),heading=field(box,'小标题',s.heading,180),body=field(box,'正文',s.body,8000,6);
+          const bullets=field(box,'要点（选填，每行一条）',(s.bullets||[]).join('\n'),240000,3,false);
+          const practice=field(box,'练习（选填）',s.practice,4000,2,false);
+          box.read=()=>{
+            const out={heading:heading.value,body:body.value};
+            if(bullets.value===(s.bullets||[]).join('\n')){if(s.bullets)out.bullets=s.bullets}
+            else out.bullets=bullets.value.split('\n').map(x=>x.trim()).filter(Boolean);
+            if(practice.value.trim())out.practice=practice.value;
+            return out;
+          };
+          return heading;
+        }
+        function addParagraph(value){
+          const box=block(paragraphs,'段落'),body=field(box,'正文',value,8000,5);box.read=()=>body.value;return body;
+        }
+        form.append(text('h3','文章内容'),text('p','可以分章节撰写，也可以只写普通段落。普通段落显示在所有章节之后。','meta'),sections,
+          jobButton('＋ 添加章节','ghost',()=>{dirty=true;addSection().focus()}),paragraphs,
+          jobButton('＋ 添加段落','ghost',()=>{dirty=true;addParagraph('').focus()}));
+        (source.sections||[]).forEach(addSection);(source.content||[]).forEach(addParagraph);
+        function collect(){
+          const article={...source};
+          for(const key of Object.keys(fields))article[key]=fields[key].value;
+          for(const [key,root] of [['sections',sections],['content',paragraphs]]){
+            if(source[key]||root.childElementCount)article[key]=Array.from(root.children,b=>b.read());
+          }
+          return article;
+        }
+        const proof=jobButton('预览','ghost',()=>{
+          const show=preview.classList.contains('hidden');
+          preview.classList.toggle('hidden',!show);form.classList.toggle('hidden',show);proof.textContent=show?'继续编辑':'预览';
+          const a=collect();main.scrollTop=0;
+          preview.replaceChildren(text('small',a.category+' · '+a.reads),text('h2',a.title),text('p',a.subtitle),text('blockquote',a.highlight));
+          for(const s of a.sections||[]){
+            preview.append(text('h3',s.heading),text('p',s.body));
+            for(const point of s.bullets||[])preview.append(text('p','• '+point));
+            if(s.practice)preview.append(text('blockquote','练习 · '+s.practice));
+          }
+          for(const p of a.content||[])preview.append(text('p',p));
+        });
+        const save=jobButton(source.status==='published'?'保存并更新线上文章':source.status==='draft'?'保存草稿':'保存修改','primary',async()=>{
+          error.textContent='';
+          if(form.classList.contains('hidden'))proof.click();
+          for(const input of form.querySelectorAll('[required]'))input.setCustomValidity(input.value.trim()?'':'请填写此项');
+          if(!form.reportValidity())return;
+          const article=collect(),parts=article.sections||[];
+          if(!parts.length&&!article.content?.length){error.textContent='请添加至少一个章节或段落';return}
+          if(new Set(parts.map(x=>x.heading.trim())).size!==parts.length){error.textContent='小标题不能重复';return}
+          if(parts.some(x=>x.bullets?.length>30)){error.textContent='每章最多填写 30 个要点';return}
+          if(source.status==='published'&&!confirm('保存后用户将看到更新后的文章，确认保存？'))return;
+          busy=true;save.disabled=true;main.inert=true;
+          try{
+            await saveArticle(article,revision);
+            if(!dialog.contains(save))return;
+            dialog.close();dialog.replaceChildren();articleNote(revision?'修改已保存':'草稿已保存，可在列表中上架');
+            if(!revision){$('articleSearch').value='';$('articleState').value='draft'}
+            await loadArticles();
+          }catch(e){error.textContent=e.message.includes('revision')?'文章已被其他人修改。请先复制保留改动，再刷新查看最新版本。':e.message}
+          finally{busy=false;save.disabled=false;main.inert=false}
+        });
+        const actions=text('div','','actions');actions.append(proof,save);footer.append(error,actions);
+        main.append(form,preview);dialog.replaceChildren(header,main,footer);dialog.showModal();
       }
       async function articleImport(preview){
         const input=$('articleImport').value,token=adminToken;
@@ -459,7 +650,7 @@
         }catch(e){if(current())root.replaceChildren(text('p',e.message+'，可刷新重试。','notice bad'))}
       }
       $('userSearch').onclick=()=>loadUsers(1);$('userPrev').onclick=()=>loadUsers(userPage-1);$('userNext').onclick=()=>loadUsers(userPage+1);
-      const tabTitles={overview:'运营总览',users:'用户运营',experts:'专家审核',market:'岗位管理',articles:'学社官方文章',reports:'内容治理',notifications:'预约通知',skills:'职业技能与任务',metrics:'PMF 数据',events:'用户行为',system:'系统与模型'};
+      const tabTitles={overview:'运营总览',users:'用户运营',directory:'专家管理',experts:'专家审核',market:'岗位管理',articles:'学社官方文章',reports:'内容治理',notifications:'预约通知',skills:'职业技能与任务',metrics:'PMF 数据',events:'用户行为',system:'系统与模型'};
       function selectTab(tab,fetchData=true){
         if(!Object.hasOwn(tabTitles,tab))return;
         ++pageRequest;++userRequest;++skillsRequest;++jobsRequest;++articleRequest;
@@ -468,10 +659,13 @@
       }
       function clearSession(message='已退出，登录会话已清除。',kind='ok'){
         adminToken='';++pageRequest;++userRequest;++articleRequest;++skillsRequest;++jobsRequest;
+        catalog=[];$('articleSearch').value='';$('articleState').value='';$('articleCount').textContent='';
+        if($('articleEditor').open)$('articleEditor').close();
+        $('articleEditor').replaceChildren();
         invalidateArticlePreview();$('articleImport').value='';$('articlePreview').disabled=false;$('articleList').replaceChildren();articleNote('');
         $('jobsList').replaceChildren();jobNote('');$('jobTotals').textContent='';$('userList').replaceChildren();$('userNote').textContent='';
         $('userStage').value=$('userStatus').value=$('userFrom').value=$('userTo').value='';userPage=jobsPage=1;
-        for(const tab of ['overview','experts','reports','notifications','skills','metrics','events','system'])$(tab).replaceChildren();
+        for(const tab of ['overview','directory','experts','reports','notifications','skills','metrics','events','system'])$(tab).replaceChildren();
         for(const id of ['ready','expertCount','reportCount','health'])$(id).textContent='—';
         $('password').value='';selectTab('overview',false);$('workspace').classList.add('hidden');$('disconnect').disabled=true;setNotice(message,kind);
       }
