@@ -389,3 +389,6 @@ assert.ok(backend.includes('max_tokens=16') && backend.includes('thinking="disab
 assert.match(backend, /if not explicit_request and existing\.get\("type"\) == "job_search"[\s\S]*keep the task saved but let normal conversation handle this message[\s\S]*return None/, 'An incomplete job-search task must not hijack unrelated chat turns')
 
 console.log('critical-flows static checks passed')
+
+assert.doesNotMatch(experts, /(?:get|set)StorageSync\(EXPERTS_CACHE_KEY/, 'Offline guides must never restore a delisted expert')
+assert.match(experts, /request !== generation.current[\s\S]*if \(!updated\) close\(\)/, 'Ignore stale lists and dismiss unavailable profiles')

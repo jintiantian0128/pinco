@@ -46,6 +46,60 @@ class BookingReplayTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
+    def test_mysql_listing_row_is_independent_and_versioned(self):
+        from unittest.mock import MagicMock
+        db = MagicMock()
+        cursor = db.cursor.return_value.__enter__.return_value
+        cursor.fetchone.side_effect = [('{}',), ('{"a":{"listed":false,"revision":1}}',)]
+        store = MagicMock(backend_name="mysql", table="fixture_state")
+        store._connect.return_value = db
+        with patch.object(main, "get_state_store", return_value=store):
+            main.expert_listings({}, lambda rows: rows.update(a={"listed": False, "revision": 1}))
+            db.commit.assert_called_once()
+            self.assertTrue(any("FOR UPDATE" in call.args[0] for call in cursor.execute.call_args_list))
+            for call in cursor.execute.call_args_list:
+                self.assertIn("expert_listings", call.args[1])
+                self.assertNotIn("pinco_state", call.args[1])
+            def conflict(rows):
+                self.assertFalse(main.is_listed(rows, "a"))
+                raise main.HTTPException(409, "stale")
+            with self.assertRaises(main.HTTPException):
+                main.expert_listings({}, conflict)
+            db.rollback.assert_called_once()
+            db.commit.assert_called_once()
+
+    def test_listing_controls_are_private_and_do_not_cancel_or_duplicate_bookings(self):
+        expert_id = self.payload["expert_id"]
+        path = "/api/v1/admin/experts"
+        target = path + "/" + expert_id + "/listing"
+        body = {"listed": False, "expected_revision": 0}
+        self.assertNotEqual(self.api.get(path).status_code, 200)
+        self.assertNotEqual(self.api.put(target, json=body).status_code, 200)
+        state = self.store.load()
+        state["experts"][0]["legal_name"] = "合成实名"
+        state["experts"].append({"id": "not-approved", "status": "pending"})
+        self.store.save(state)
+        committed = self.create()
+        admin = {"X-Pinco-Admin-Token": "fixture"}
+        with patch.object(main, "PINCO_ADMIN_TOKEN", "fixture"):
+            rows = self.api.get(path, headers=admin).json()["experts"]
+            self.assertEqual(rows[0]["legal_name"], "合成实名")
+            self.assertNotIn("owner_user_id", rows[0])
+            self.assertNotIn("not-approved", [x["id"] for x in rows])
+            self.assertEqual(self.api.put(path+"/not-approved/listing", headers=admin, json=dict(body, listed=True)).status_code, 404)
+            self.assertEqual(self.api.put(target, headers=admin, json=dict(body, listed="false")).status_code, 422)
+            self.assertEqual(self.api.put(target, headers=admin, json=body).status_code, 200)
+            self.assertEqual(self.api.put(target, headers=admin, json=dict(body, listed=True)).status_code, 409)
+            public = self.api.get("/api/v1/experts").json()["experts"]
+            self.assertNotIn(expert_id, [x["id"] for x in public])
+            self.assertEqual(self.create()["booking"]["id"], committed["booking"]["id"])
+            self.assertEqual(self.post(dict(self.payload, slot="other")).status_code, 409)
+            self.assertEqual(len(self.store.load()["expert_bookings"]), 1)
+            self.assertEqual(self.api.put(target, headers=admin, json={"listed":True, "expected_revision":1}).status_code, 200)
+            public = self.api.get("/api/v1/experts").json()["experts"]
+            self.assertIn(expert_id, [x["id"] for x in public])
+            self.assertNotIn("合成实名", str(public))
+
     def test_lost_success_retry_after_curated_rotation_and_confirmation(self):
         with patch.object(main, "build_expert_briefing", wraps=main.build_expert_briefing) as briefing:
             committed = self.create()
