@@ -71,3 +71,18 @@ test('late account page response after logout cannot reappear or invalidate a ne
   assert.equal(f.visible(),true);assert.equal(f.$('userList').textContent,'');assert.equal(f.$('panelTitle').textContent,'运营总览')
  }finally{f.dom.window.close()}
 })
+
+test('pilot funnel shows only measured conversions, with unavailable sources separated', async()=>{
+ const f=fixture()
+ try{
+  const empty={entered:0,started:0,completed:0,saved:0,feedback:0,rate:null}
+  const total={...empty,entered:2,started:1,completed:1,rate:.5}
+  const pilot={day:'2026-12-29',total,today:total,channels:{xhs:total,unknown:empty,wechat:empty,referral:empty,woshipm:empty},
+    first_task:{job_recommendation:1,jd_resume:0,interview:0},recommendations_7d:{met:1,partial:0,failed:0,no_results:2,unknown:0}}
+  f.routes.set('/api/v1/admin/operations',()=>response(200,{...summary,pilot}))
+  await f.login()
+  const content=f.$('overview').textContent
+  assert.match(content,/小红书1 \/ 2/);assert.match(content,/转化 50%/);assert.match(content,/未知渠道暂无样本/)
+  assert.match(content,/空结果 2/);assert.match(content,/真实试用者需另行确认/)
+ }finally{f.dom.window.close()}
+})

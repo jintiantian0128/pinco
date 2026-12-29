@@ -242,3 +242,24 @@ test('actual Mine failed recheck remains uncertain and disabled until actual suc
 test('actual Mine newer same-user StrictMode GET and successful write cannot be overwritten by old effect GET',async t=>{
   const h=await supportFixture(t,{strict:true});assert.equal(h.gets.length,2);await h.settle(h.gets[1],remoteSupport);await h.click(h.switches()[1]);await h.settle(h.posts[0],{...remoteSupport,memory_consent:false});assert.equal(h.switches()[1].dataset.checked,'false');await h.settle(h.gets[0],{mode:'listen',follow_up_enabled:true,memory_consent:true});assert.equal(h.switches()[0].dataset.checked,'false');assert.equal(h.switches()[1].dataset.checked,'false');assert.match(h.modes()[3].className,/optionChipActive/)
 })
+
+test('launch attribution accepts only public channel tags and cannot block bootstrap', async () => {
+  const code = transpile(src('./src/utils/session.ts'))
+  const boot = async (query, envVersion = 'release') => {
+    const out = {}
+    const taro = {
+      getStorageSync: () => 'device', login: async () => ({code:'fake'}),
+      getAccountInfoSync: () => ({miniProgram:{envVersion}}),
+      getLaunchOptionsSync: () => ({query})
+    }
+    vm.runInNewContext(code, {exports:out, require:()=>taro, process:{env:{TARO_ENV:'weapp'}}})
+    return out.getBootstrapPayload()
+  }
+  assert.equal((await boot({pinco_src:'xhs'})).pinco_src, 'xhs')
+  assert.equal((await boot({scene:'pinco_src%3Dwoshipm'})).pinco_src, 'woshipm')
+  assert.equal((await boot({scene:'%E0'})).pinco_src, 'unknown')
+  assert.equal((await boot({},'trial')).client_env, 'unknown')
+  const payload = await boot({pinco_src:'private', phone:'private'})
+  assert.equal(payload.client_env, 'release')
+  assert.equal(JSON.stringify(payload).includes('private'), false)
+})
