@@ -15,6 +15,7 @@ from urllib.request import Request as UrlRequest, urlopen
 from http.client import IncompleteRead
 from state_store import StateStore, create_state_store
 import experience
+import overview_access
 from career_taxonomy import role_interview_focus, translate_job_query
 import seeker
 import market
@@ -3889,6 +3890,36 @@ def admin_users_overview(
                                  date_from.isoformat() if date_from else None, date_to.isoformat() if date_to else None)
     except Exception as error:
         raise HTTPException(503, "用户运营数据暂不可用，请稍后重试") from error
+
+
+def _overview_key():
+    return overview_access.key(PINCO_ADMIN_TOKEN, PINCO_ADMIN_USERNAME, PINCO_ADMIN_PASSWORD)
+
+
+@app.post(overview_access.PATH)
+def enable_pilot_overview(request: Request, x_pinco_admin_token: Optional[str] = Header(default=None)):
+    overview_access.same_origin(request)
+    require_admin_token(x_pinco_admin_token)
+    return overview_access.remember(_overview_key())
+
+
+@app.delete(overview_access.PATH)
+def forget_pilot_overview(request: Request):
+    overview_access.same_origin(request)
+    return overview_access.forget()
+
+
+@app.get(overview_access.PATH)
+def read_pilot_overview(request: Request):
+    overview_access.same_origin(request)
+    expires = overview_access.expiry(request, _overview_key())
+    current = datetime.now(timezone.utc)
+    try:
+        pilot = ops_metrics.pilot_summary(load_beta_state(), current)
+    except Exception:
+        raise HTTPException(503, "总览数据暂不可用，请重试") from None
+    return overview_access.response({"pilot": pilot, "expires_at": expires,
+                                     "generated_at": current.isoformat(), "release_sha": PINCO_RELEASE_SHA})
 
 
 @app.get("/api/v1/admin/operations")
