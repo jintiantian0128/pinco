@@ -834,6 +834,8 @@ class AdminLoginRequest(BaseModel):
 class MiniappBootstrapRequest(BaseModel):
     device_id: str
     platform: str = "weapp"
+    client_env: str = ""
+    pinco_src: str = ""
     code: Optional[str] = None
     nickname: Optional[str] = None
 
@@ -2689,6 +2691,7 @@ def miniapp_bootstrap(request: MiniappBootstrapRequest):
     with _state_lock:
         state = load_beta_state()
         user = ensure_user(state, request.device_id, request.nickname, request.platform, request.code)
+        ops_metrics.pilot_entry(user, request.platform, request.client_env, request.pinco_src, now_iso())
         session_token = issue_user_session(user)
         save_beta_state(state)
     membership_data = _membership_to_response(user.get("membership", {"plan_id": "free"})).model_dump()
@@ -3860,6 +3863,7 @@ def submit_pilot_feedback(request: PilotFeedbackRequest):
         state["pilot_feedback"] = [
             item for item in rows if item.get("user_id") != request.user_id
         ] + [feedback]
+        ops_metrics.pilot_step(state["users"][request.user_id], "feedback", submitted_at)
         append_product_event_to_state(state, "pilot.feedback.submitted", request.user_id, {
             "professional_value_score": request.professional_value_score,
             "emotional_value_score": request.emotional_value_score,
@@ -3897,6 +3901,7 @@ def admin_operations(x_pinco_admin_token: Optional[str] = Header(default=None)):
         state = load_beta_state()
         summary["users"] = ops_metrics.build(state, datetime.now(timezone.utc), include_rows=False)
         summary["business"] = ops_metrics.business(state)
+        summary["pilot"] = ops_metrics.pilot_summary(state, datetime.now(timezone.utc))
     except Exception:
         pass
     try:
@@ -5276,6 +5281,7 @@ def create_workspace_job(request: WorkspaceJobCreateRequest):
             career_loop.record(job, request.status, now_iso())
         jobs.insert(0, job)
         user["jobs"] = jobs[:200]
+        ops_metrics.pilot_step(user, "saved", job["created_at"])
         append_product_event_to_state(state, "workspace.job.saved", request.user_id, {
             "job_id": job["id"], "source": job["source"], "has_jd": bool(job["jd_text"])
         })
@@ -7031,6 +7037,7 @@ def _save_agent_task(user_id: str, task: Dict[str, Any]) -> Dict[str, Any]:
         else:
             tasks[existing_index] = deepcopy(task)
         user["agent_tasks"] = tasks[:30]
+        ops_metrics.pilot_task(user, task)
         append_product_event_to_state(state, f"agent.task.{task.get('status', 'updated')}", user_id, {
             "task_id": task.get("id"), "task_type": task.get("type"), "step_count": len(task.get("steps") or []),
         })
@@ -9016,6 +9023,7 @@ questions 必须刚好 {total_questions} 题，从最影响临场表现的问题
         sessions = user.setdefault("interview_sessions", [])
         sessions.insert(0, session)
         user["interview_sessions"] = sessions[:50]
+        ops_metrics.pilot_step(user, "started", session["created_at"], "interview", session["created_at"])
         record_membership_usage(state, request.user_id, "interview_used")
         append_product_event_to_state(state, "interview.practice.started", request.user_id, {
             "duration_minutes": duration,
@@ -9188,6 +9196,9 @@ async def answer_interview_practice(session_id: str, request: InterviewPracticeA
         if is_final:
             session["status"] = "completed"
             session["report"] = evaluation["report"]
+            if isinstance(session["report"], dict) and session["report"]:
+                ops_metrics.pilot_step(state["users"][request.user_id], "completed", session["updated_at"],
+                                       "interview", session.get("created_at"))
             if session.get("mode") == "弱项复练" and session.get("answers"):
                 first_scores = session["answers"][0].get("scores") or {}
                 latest_scores = answer_record["scores"]

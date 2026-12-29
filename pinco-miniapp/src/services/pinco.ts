@@ -44,6 +44,8 @@ export const bootstrapMiniapp = async (payload: {
   device_id: string
   code?: string
   platform: string
+  client_env?: string
+  pinco_src?: string
   nickname?: string
 }) => {
   return apiRequest<MiniappBootstrapResponse>('/api/v1/miniapp/bootstrap', 'POST', payload)

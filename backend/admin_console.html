@@ -380,6 +380,22 @@
         const metric=(title,value,desc,tab)=>{const card=text('article','','metricCard');card.append(text('span',title,'muted'),text('strong',show(value)),text('small',desc));const b=text('button','查看','btn ghost');b.onclick=()=>selectTab(tab);card.append(b);return card};
         const group=(title,cards)=>{root.append(text('h3',title));const grid=text('div','','metricGrid');cards.forEach(x=>grid.append(metric(...x)));root.append(grid)};
         const d=m?.decision_metrics,p=u?.feedback,intents=p?.return_intents,app=business?.applications,b=business?.bookings;
+        const pilot=ops?.pilot,all=pilot?.total,today=pilot?.today,q=pilot?.recommendations_7d,types=pilot?.first_task;
+        if(all && today && q && types && pilot.channels){
+          group('正式版试用路径 · '+pilot.day,[
+            ['首次进入',all.entered,'今日新增 '+today.entered+' 个微信绑定账户，按首次可识别启动统计','users'],
+            ['发起核心任务',all.started,'今日首次发起 '+today.started+' 个账户，包含待确认计划','users'],
+            ['完成核心任务',all.completed,'今日首次达成 '+today.completed+' 个账户，累计转化 '+ratio(all.rate),'users'],
+            ['完成后反馈',all.feedback,'今日首次反馈 '+today.feedback+' 个账户，保存过岗位的账户累计 '+all.saved+' 个','users']]);
+          root.append(text('p','首个完成任务为岗位推荐 '+types.job_recommendation+'、简历优化 '+types.jd_resume+'、面试报告 '+types.interview+'。按账户去重，可能含内部人员。真实试用者需另行确认。','meta'));
+          root.append(text('p','近 7 天有更新的留存岗位推荐任务（本组账户，含其他环境） · 达标 '+q.met+'，部分达标 '+q.partial+'，空结果 '+q.no_results+'，失败 '+q.failed+'，其他 '+q.unknown+'。不含普通搜索。','meta'));
+          if(all.entered){
+            group('首次进入渠道 · 完成账户 / 进入账户', Object.entries({xhs:'小红书',woshipm:'人人都是产品经理',wechat:'微信',referral:'转介绍',unknown:'未知渠道'}).map(([key,name])=>{
+              const row=pilot.channels[key];
+              return [name,row?.entered?row.completed+' / '+row.entered:'暂无样本','发起 '+show(row?.started)+'，完成后反馈 '+show(row?.feedback)+'，转化 '+ratio(row?.rate),'users']
+            }));
+          }else root.append(text('p','暂无正式版微信绑定样本。旧版未携带环境标记，无法推算历史转化。','meta'));
+        }else root.append(text('p','正式版试用路径数据暂不可用。','meta'));
         group('首批试用观察',[
           ['当前账户记录',u?.account_count,'不是去重自然人，也不代表前10名真实用户','users'],
           ['近7天有启动记录',u?.recent_started_accounts,'仅bootstrap，不等于有效活跃','users'],
