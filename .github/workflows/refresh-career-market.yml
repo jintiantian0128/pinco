@@ -6,7 +6,10 @@ on:
   # Exercise changes to this publisher on main using the same serialized job.
   push:
     branches: [main]
-    paths: ['.github/workflows/refresh-career-market.yml']
+    paths:
+      - '.github/workflows/refresh-career-market.yml'
+      - 'market-inbox/*.json'
+      - 'scripts/market_inbox.py'
 permissions:
   contents: read
   id-token: write
@@ -17,7 +20,7 @@ jobs:
   refresh:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: backend
@@ -29,34 +32,36 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -r requirements.txt
-      - name: Discover, validate and import
+      - name: Verify importer before authorizing delivery
+        run: PYTHONPATH=.:../scripts python -m unittest discover -s ../scripts -p 'test_market_inbox.py'
+      - name: Restore receipts and unsent public observations
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/pinco-market-v1
+          key: market-outbox-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: market-outbox-v1-
+      - name: Import reviewed public observations
+        id: inbox
         env:
           PINCO_MARKET_IMPORT_TOKEN: ${{ secrets.PINCO_MARKET_IMPORT_TOKEN }}
-        shell: bash
         run: |
           set -eo pipefail
-          python -u daily_market.py --publish 2>&1 | tee "$RUNNER_TEMP/market-import.log"
-      - name: Summarize discovery and verified production receipt
-        if: always()
-        shell: bash
+          PYTHONPATH=. python -u ../scripts/market_inbox.py inbox 2>&1 | tee "$RUNNER_TEMP/inbox.log"
+      - name: Discover, validate and import
+        id: discovery
+        if: ${{ !cancelled() && github.event_name != 'push' && steps.inbox.outcome != 'skipped' }}
+        env:
+          PINCO_MARKET_IMPORT_TOKEN: ${{ secrets.PINCO_MARKET_IMPORT_TOKEN }}
         run: |
-          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json, os
-          from pathlib import Path
-          log = Path(os.environ['RUNNER_TEMP']) / 'market-import.log'
-          counts = {}
-          for line in log.read_text().splitlines() if log.is_file() else []:
-              try:
-                  row = json.loads(line)
-              except ValueError:
-                  continue
-              if isinstance(row, dict):
-                  counts.update({k: v for k, v in row.items() if type(v) is int and v >= 0})
-          print('### Production listing refresh')
-          print('|Measurement|Count|\n|---|---:|')
-          for key in ('direct_links', 'discovery_errors', 'verified_records', 'fresh_details',
-                      'acknowledged_attempt', 'received', 'added', 'eligible', 'history'):
-              print('|', key, '|', counts.get(key, 'unconfirmed'), '|')
-          if 'received' not in counts:
-              print('\nNo validated receipt. Check the batch before retrying.')
-          PY
+          set -eo pipefail
+          PYTHONPATH=. python -u ../scripts/market_inbox.py crawl 2>&1 | tee "$RUNNER_TEMP/crawl.log"
+      - name: Retain acknowledged batches and pending crawl retries
+        if: always() && steps.inbox.outcome != 'skipped'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/pinco-market-v1
+          key: market-outbox-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Summarize only acknowledged production deliveries
+        if: always()
+        run: |
+          PYTHONPATH=. python ../scripts/market_inbox.py summary >> "$GITHUB_STEP_SUMMARY"
