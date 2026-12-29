@@ -27,7 +27,7 @@
 <body>
   <main class="shell">
     <section class="hero">
-      <div><div class="eyebrow">Pinco Operations</div><h1>运营工作台</h1><p>管理岗位、处理专家申请、学社举报并查看真实 PMF 数据。使用云托管中配置的管理员账号登录；登录凭证只保存在当前页面内存，刷新或关闭页面后即清除。</p></div>
+      <div><div class="eyebrow">Pinco Operations</div><h1>运营工作台</h1><p>管理岗位、处理专家申请、学社举报并查看真实 PMF 数据。使用云托管中配置的管理员账号登录；管理员权限仅在本页有效，刷新后需重新登录才能操作。</p></div>
       <div class="badge">先核验，再展示</div>
     </section>
     <section class="login">
@@ -35,6 +35,14 @@
       <input id="password" class="token" type="password" autocomplete="current-password" placeholder="管理员密码">
       <button id="connect" class="btn primary">登录工作台</button>
       <button id="disconnect" class="btn ghost" disabled>断开并清除</button>
+    </section>
+    <section id="readerControls" class="panel hidden">
+      <label><input id="rememberPilot" type="checkbox"> 在这台受信任设备保留 7 天只读试用总览</label>
+      <p class="meta">勾选后登录，日报可在同一浏览器读取汇总数字。其他人使用此浏览器也能看到汇总。用户详情和管理操作始终需要登录。</p>
+      <button id="forgetPilot" class="btn ghost hidden">清除此设备的只读权限</button>
+      <button id="retryPilot" class="btn ghost hidden">重新获取总览</button>
+      <p id="pilotNotice" role="status" class="meta"></p>
+      <div id="pilotReader" class="hidden"></div>
     </section>
     <div id="notice" class="notice">管理员账号由云托管环境变量 PINCO_ADMIN_USERNAME / PINCO_ADMIN_PASSWORD 设置。</div>
     <section id="workspace" class="hidden">
@@ -374,10 +382,10 @@
       const taskStatusLabels={awaiting_input:'待补信息',awaiting_confirmation:'待确认',running:'执行中',completed:'完成',no_results:'无可用结果',failed:'失败',cancelled:'取消',superseded:'替换',unknown:'未知'};
       const show=value=>value==null?'暂无数据':String(value);
       const ratio=value=>value==null?'暂无样本':`${Math.round(value*100)}%`;
-      function renderOverview(ops,m,t){
-        const root=$('overview'),u=ops?.users,business=ops?.business,market=ops?.market,articles=ops?.articles;
+      function renderOverview(ops,m,t,readOnly=false){
+        const root=readOnly?$('pilotReader'):$('overview'),u=ops?.users,business=ops?.business,market=ops?.market,articles=ops?.articles;
         root.replaceChildren(text('p','账户记录包含测试及运营账号，不等于真实试用用户。统计时间：'+(ops?.generated_at||'暂无')+'（UTC）。','meta'));
-        const metric=(title,value,desc,tab)=>{const card=text('article','','metricCard');card.append(text('span',title,'muted'),text('strong',show(value)),text('small',desc));const b=text('button','查看','btn ghost');b.onclick=()=>selectTab(tab);card.append(b);return card};
+        const metric=(title,value,desc,tab)=>{const card=text('article','','metricCard');card.append(text('span',title,'muted'),text('strong',show(value)),text('small',desc));if(readOnly)return card;const b=text('button','查看','btn ghost');b.onclick=()=>selectTab(tab);card.append(b);return card};
         const group=(title,cards)=>{root.append(text('h3',title));const grid=text('div','','metricGrid');cards.forEach(x=>grid.append(metric(...x)));root.append(grid)};
         const d=m?.decision_metrics,p=u?.feedback,intents=p?.return_intents,app=business?.applications,b=business?.bookings;
         const pilot=ops?.pilot,all=pilot?.total,today=pilot?.today,q=pilot?.recommendations_7d,types=pilot?.first_task;
@@ -396,6 +404,7 @@
             }));
           }else root.append(text('p','暂无正式版微信绑定样本。旧版未携带环境标记，无法推算历史转化。','meta'));
         }else root.append(text('p','正式版试用路径数据暂不可用。','meta'));
+        if(readOnly)return;
         group('首批试用观察',[
           ['当前账户记录',u?.account_count,'不是去重自然人，也不代表前10名真实用户','users'],
           ['近7天有启动记录',u?.recent_started_accounts,'仅bootstrap，不等于有效活跃','users'],
@@ -466,9 +475,66 @@
         for(const id of ['ready','expertCount','reportCount','health'])$(id).textContent='—';
         $('password').value='';selectTab('overview',false);$('workspace').classList.add('hidden');$('disconnect').disabled=true;setNotice(message,kind);
       }
-      $('connect').onclick=async()=>{const username=$('username').value.trim();const password=$('password').value;if(!username||!password){setNotice('请输入管理员账号和密码。','bad');return}const button=$('connect');button.disabled=true;try{const response=await fetch(apiUrl('/api/v1/admin/login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password}),cache:'no-store'});let body={};try{body=await response.json()}catch{}if(!response.ok)throw new Error(typeof body.detail==='string'?body.detail:`登录失败 (${response.status})`);adminToken=body.access_token||'';$('password').value='';if(!adminToken)throw new Error('登录服务未返回有效会话');$('workspace').classList.remove('hidden');$('disconnect').disabled=false;await selectTab('overview')}catch(error){adminToken='';$('password').value='';setNotice(error.message||'登录失败','bad')}finally{button.disabled=false}};
-      $('disconnect').onclick=()=>clearSession();
-      $('refresh').onclick=()=>load();document.querySelectorAll('.tab').forEach(x=>x.onclick=()=>selectTab(x.dataset.tab));['username','password'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter')$('connect').click()}));window.addEventListener('pagehide',()=>{clearSession()});
+      let readerGeneration=0;
+      const readerEnabled=location.protocol==='https:';
+      function hideReader(){
+        ++readerGeneration;
+        $('pilotReader').replaceChildren();
+        $('pilotReader').classList.add('hidden');
+        $('retryPilot').classList.add('hidden');
+      }
+      async function readAccess(method='GET'){
+        const generation=++readerGeneration;
+        const headers={'X-Pinco-Overview':'1'};
+        if(method==='POST')headers['X-Pinco-Admin-Token']=adminToken;
+        const status=$('pilotNotice');
+        try{
+          const result=await fetch(apiUrl('/api/v1/admin/pilot-summary'),{method,headers,cache:'no-store',credentials:'same-origin'});
+          if(generation!==readerGeneration)return;
+          if(method==='GET' && result.status===401){
+            hideReader();$('forgetPilot').classList.add('hidden');
+            status.textContent='此浏览器未开通只读总览，或权限已到期。';
+            return;
+          }
+          if(!result.ok)throw new Error();
+          const data=await result.json();
+          if(generation!==readerGeneration)return;
+          if(method==='DELETE'){
+            hideReader();$('rememberPilot').checked=false;$('forgetPilot').classList.add('hidden');
+            status.textContent='已清除此设备的只读权限。';return;
+          }
+          if(method==='POST'){
+            // Confirm that the browser actually kept the cookie.
+            return readAccess('GET');
+          }
+          if(!data.pilot||!data.expires_at)throw new Error();
+          $('forgetPilot').classList.remove('hidden');
+          status.textContent='只读试用总览有效至 '+new Date(data.expires_at*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'（北京时间）。';
+          if(!adminToken){
+            renderOverview(data,null,null,true);
+            $('pilotReader').classList.remove('hidden');
+            $('retryPilot').classList.remove('hidden');
+          }
+        }catch{
+          if(generation!==readerGeneration)return;
+          hideReader();
+          $('forgetPilot').classList.remove('hidden');
+          $('retryPilot').classList.remove('hidden');
+          status.textContent=method==='DELETE'?'只读权限清除未确认，请重新清除。':'只读总览暂不可用，请重试或重新登录。';
+        }
+      }
+      if(readerEnabled){
+        $('readerControls').classList.remove('hidden');
+        $('forgetPilot').onclick=()=>readAccess('DELETE');
+        $('retryPilot').onclick=()=>readAccess();
+        readAccess();
+      }
+      $('connect').onclick=async()=>{const username=$('username').value.trim();const password=$('password').value;if(!username||!password){setNotice('请输入管理员账号和密码。','bad');return}const button=$('connect');button.disabled=true;hideReader();try{const response=await fetch(apiUrl('/api/v1/admin/login'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password}),cache:'no-store'});let body={};try{body=await response.json()}catch{}if(!response.ok)throw new Error(typeof body.detail==='string'?body.detail:`登录失败 (${response.status})`);adminToken=body.access_token||'';$('password').value='';if(!adminToken)throw new Error('登录服务未返回有效会话');$('workspace').classList.remove('hidden');$('disconnect').disabled=false;
+        if(readerEnabled&&$('rememberPilot').checked)await readAccess('POST');
+        await selectTab('overview')}catch(error){adminToken='';$('password').value='';setNotice(error.message||'登录失败','bad')}finally{button.disabled=false}};
+      $('disconnect').onclick=()=>{clearSession();hideReader();if(readerEnabled)return readAccess('DELETE')};
+      $('refresh').onclick=()=>load();document.querySelectorAll('.tab').forEach(x=>x.onclick=()=>selectTab(x.dataset.tab));['username','password'].forEach(id=>$(id).addEventListener('keydown',e=>{if(e.key==='Enter')$('connect').click()}));window.addEventListener('pagehide',()=>{hideReader();clearSession()});
+      window.addEventListener('pageshow',e=>{if(e.persisted&&readerEnabled)readAccess()});
     })();
   </script>
 </body>

@@ -31,6 +31,7 @@ function fixture(){
   const u=new URL(url),path=u.pathname;calls.push({path,query:u.search,method:opts.method||'GET',token:opts.headers?.['X-Pinco-Admin-Token']})
   if(path==='/api/v1/admin/login')return response(200,{access_token:'test-session-'+(++logins)})
   if(routes.has(path))return routes.get(path)(u,opts)
+  if(path==='/api/v1/admin/pilot-summary')return response(401,{})
   return defaults[path]===undefined?response(404,{detail:'fixture path unavailable'}):response(200,defaults[path])
  }
  w.eval(code)
@@ -41,7 +42,7 @@ test('default workbench uses aggregates only, loads sensitive legacy review tabs
  const f=fixture();try{
   await f.login();assert.equal(f.visible(),true);assert.equal(f.$('panelTitle').textContent,'运营总览')
   assert.match(f.$('overview').textContent,/当前账户记录/);assert.match(f.$('overview').textContent,/已发布学社文章/)
-  assert.deepEqual(f.calls.map(x=>x.path).sort(),['/api/v1/admin/login','/api/v1/admin/operations','/api/v1/admin/metrics/pmf','/api/v1/miniapp/readiness','/health'].sort())
+  assert.deepEqual(f.calls.map(x=>x.path).sort(),['/api/v1/admin/pilot-summary','/api/v1/admin/login','/api/v1/admin/operations','/api/v1/admin/metrics/pmf','/api/v1/miniapp/readiness','/health'].sort())
   await f.tab('users');assert.match(f.$('userList').textContent,/fake-ref/);assert.match(f.$('userList').textContent,/最近启动/)
   f.$('userStage').value='progressed';await f.$('userSearch').onclick();assert.match(f.calls.at(-1).query,/stage=progressed/)
   await f.tab('experts');assert.equal(f.calls.at(-1).path,'/api/v1/admin/expert-applications')
@@ -84,5 +85,31 @@ test('pilot funnel shows only measured conversions, with unavailable sources sep
   const content=f.$('overview').textContent
   assert.match(content,/小红书1 \/ 2/);assert.match(content,/转化 50%/);assert.match(content,/未知渠道暂无样本/)
   assert.match(content,/空结果 2/);assert.match(content,/真实试用者需另行确认/)
+ }finally{f.dom.window.close()}
+})
+test('saved reader shows counters without operator controls, then clears them on logout',async()=>{
+ const f=fixture(),path='/api/v1/admin/pilot-summary'
+ try{
+  const empty={entered:0,started:0,completed:0,feedback:0,saved:0,rate:null}
+  const pilot={day:'2026-12-29',total:empty,today:empty,channels:{},recommendations_7d:{},first_task:{}}
+  f.routes.set(path,(u,opts)=>response(200,{pilot,expires_at:2000000000}))
+  await f.$('retryPilot').onclick()
+  assert.match(f.$('pilotReader').textContent,/正式版试用路径/)
+  assert.equal(f.visible(),false)
+  assert.equal(f.$('pilotReader').querySelector('button'),null)
+  assert.deepEqual(f.calls.map(x=>x.path),[path,path])
+  await f.$('forgetPilot').onclick()
+  assert.equal(f.$('pilotReader').textContent,'')
+  assert.equal(f.calls.at(-1).method,'DELETE')
+  f.$('rememberPilot').checked=true
+  await f.login()
+  const calls=f.calls.filter(c=>c.path===path)
+  assert.equal(calls.at(-2).method,'POST')
+  assert.ok(calls.at(-2).token)
+  assert.equal(calls.at(-1).token,undefined)
+  assert.equal(f.visible(),true)
+  await f.$('disconnect').onclick()
+  assert.equal(f.calls.at(-1).method,'DELETE')
+  assert.equal(f.visible(),false)
  }finally{f.dom.window.close()}
 })

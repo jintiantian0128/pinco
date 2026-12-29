@@ -37,7 +37,7 @@ const MembershipPage: React.FC = () => {
         fetchMembershipStatus(userProfile.user_id),
         fetchPaymentOrders(userProfile.user_id, 'membership').catch((error) => {
           console.warn('[Membership] pending payment list unavailable', error)
-          return { orders: [] }
+          return { orders: [] as PaymentOrderStatus[] }
         }),
       ])
       setPlans(plansResp.plans)
