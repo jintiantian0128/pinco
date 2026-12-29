@@ -5775,10 +5775,86 @@ def secrets_compare(left: str, right: str) -> bool:
     import hmac
     return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
+class ExpertListingChange(BaseModel):
+    listed: bool = Field(strict=True)
+    expected_revision: int = Field(strict=True, ge=0)
+
+
+def expert_listings(state, change=None):
+    # Keep MySQL switches in a separate row. A concurrent profile/booking
+    # save replaces pinco_state wholesale and must never resurrect a listing.
+    store = get_state_store()
+    if store.backend_name != "mysql":
+        rows = state.get("expert_listings", {})
+        if change:
+            change(rows)
+            state["expert_listings"] = rows
+            save_beta_state(state)
+        return rows
+    db = store._connect()
+    key = "expert_listings"
+    try:
+        with db.cursor() as cursor:
+            if change:
+                cursor.execute(f"INSERT IGNORE INTO `{store.table}` (state_key,state_json) VALUES (%s,%s)", (key, "{}"))
+            lock = " FOR UPDATE" if change else ""
+            cursor.execute(f"SELECT state_json FROM `{store.table}` WHERE state_key=%s" + lock, (key,))
+            row = cursor.fetchone()
+            rows = json.loads(row[0]) if row else {}
+            if change:
+                change(rows)
+                cursor.execute(f"UPDATE `{store.table}` SET state_json=%s WHERE state_key=%s", (json.dumps(rows), key))
+        if change:
+            db.commit()
+        return rows
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def is_listed(rows, expert_id):
+    return expert_id not in rows or rows[expert_id].get("listed") is True
+
+
+@app.get("/api/v1/admin/experts")
+def admin_expert_directory(x_pinco_admin_token: Optional[str] = Header(default=None)):
+    require_admin_token(x_pinco_admin_token)
+    state = load_beta_state()
+    rows = expert_listings(state)
+    return {"experts": [
+        {"id": item["id"], "name": item.get("name"), "legal_name": item.get("legal_name"),
+         "title": item.get("title"), "service_name": item.get("service_name"),
+         "listed": is_listed(rows, item["id"]), "revision": rows.get(item["id"], {}).get("revision", 0)}
+        for item in state["experts"] if item.get("status") == "approved"
+    ]}
+
+
+@app.put("/api/v1/admin/experts/{expert_id}/listing")
+def change_expert_listing(expert_id: str, request: ExpertListingChange,
+                          x_pinco_admin_token: Optional[str] = Header(default=None)):
+    require_admin_token(x_pinco_admin_token)
+    with _state_lock:
+        state = load_beta_state()
+        if not any(item.get("id") == expert_id and item.get("status") == "approved" for item in state["experts"]):
+            raise HTTPException(404, "找不到已通过审核的专家")
+
+        def update(rows):
+            revision = rows.get(expert_id, {}).get("revision", 0)
+            if revision != request.expected_revision:
+                raise HTTPException(409, "专家状态已变更，请刷新后重试")
+            rows[expert_id] = {"listed": request.listed, "revision": revision + 1, "updated_at": now_iso()}
+
+        return expert_listings(state, update)[expert_id]
+
+
 @app.get("/api/v1/experts")
 def list_experts():
     state = load_beta_state()
-    experts = [item for item in state.get("experts", []) if item.get("status") == "approved"]
+    rows = expert_listings(state)
+    experts = [item for item in state.get("experts", [])
+               if item.get("status") == "approved" and is_listed(rows, item["id"])]
     return {"experts": [serialize_expert(state, item) for item in experts]}
 
 @app.post("/api/v1/experts/applications")
@@ -6118,6 +6194,8 @@ def create_booking(request: BookingCreateRequest):
                                 "service_timeline": user.get("service_timeline", [])}
                 # Legacy/changed request: never rebuild context or guess original consent.
                 raise HTTPException(status_code=409, detail="你已有该时段的有效预约，请在我的预约中查看或取消后重新申请。")
+        if not is_listed(expert_listings(state), expert["id"]):
+            raise HTTPException(409, detail="该专家已下架，暂不接受新预约，请刷新后重选")
         if request.slot not in expert.get("slots", []):
             raise HTTPException(status_code=409, detail="该时段已不可约，请刷新后重选")
         try:
