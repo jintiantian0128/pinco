@@ -1,0 +1,54 @@
+[
+  {
+    "platform": "zhaopin",
+    "url": "https://www.zhaopin.com/jobdetail/CC000544460J40724389016.htm",
+    "checked_at": "2026-12-30T08:04:35+08:00",
+    "status": "detail",
+    "title": "AI产品经理",
+    "company": "软通动力信息技术(集团)股份有限公司",
+    "location": "广州·增城区",
+    "summary": "负责AIGC视频混剪产品策略、调研、设计和迭代，协同技术团队优化算法效果及运营效率。本科及以上，3–5年相关产品经验；计算机相关专业、研发或产品科班背景优先。",
+    "jd_description": "制定AIGC视频混剪产品策略，开展市场调研与竞品分析，设计并优化产品体验，协同技术团队推动AI算法应用及产品生命周期管理。",
+    "requirements": "必需：本科及以上学历；3–5年相关产品经验；能独立完成产品设计与验证，具备需求分析、市场洞察和沟通协调能力。优先：计算机相关专业、研发或产品科班背景。视频产品经验非必需。",
+    "salary_range": null
+  },
+  {
+    "platform": "zhaopin",
+    "url": "https://www.zhaopin.com/jobdetail/CC120205180J40903014213.htm",
+    "checked_at": "2026-12-30T08:04:35+08:00",
+    "status": "detail",
+    "title": "AI Agent工程师 - 平台与框架（成都）(J13932)",
+    "company": "曙光信息产业（北京）有限公司",
+    "location": "成都·双流区",
+    "summary": "研发Agent运行平台、SDK、模型网关和评测基础设施，支持多智能体编排、工具接入、异常恢复与全链路可观测。本科及以上，1–3年；需掌握至少一种主流开发语言及分布式系统研发。Agent平台、模型网关或评测开源项目经历优先。",
+    "jd_description": "负责AI Agent运行平台及基础框架研发，建设规划执行、工作流编排、状态记忆、多Agent协同、SDK/API、模型网关、工具沙箱、异常恢复和评测基础设施。",
+    "requirements": "必需：本科及以上，计算机或软件工程等相关专业；1–3年经验；掌握Go、Java、Python或TypeScript至少一种，具备复杂平台或分布式系统研发经验，理解Agent运行机制、工作流编排和Tool Use，熟悉微服务、数据库、消息队列、缓存及容器。优先：参与过Agent框架、开发平台、模型网关、评测平台或开源项目。",
+    "salary_range": null
+  },
+  {
+    "platform": "zhaopin",
+    "url": "https://www.zhaopin.com/jobdetail/CCL1528123530J40871959311.htm",
+    "checked_at": "2026-12-30T08:04:35+08:00",
+    "status": "detail",
+    "title": "AI短视频文案策划 AIGC方向",
+    "company": "杭州鸿豚智能科技有限公司",
+    "location": "杭州·拱墅区",
+    "summary": "创作短视频口播稿、脚本、标题及发布文案，使用AI工具辅助创意和润色，并根据内容数据优化表达。大专及以上，经验不限，明确接受应届生或无经验者。",
+    "jd_description": "负责短视频口播稿、剧情脚本、标题及发布文案创作，结合热点和用户需求使用AI工具辅助资料整理、创意发散与文案润色，协同制作团队并跟踪数据优化内容。",
+    "requirements": "必需：大专及以上，专业不限；应届生或无经验者均可投递；具备写作表达能力、热点与用户洞察，愿意学习并使用AI内容生产工具。页面未列额外优先条件。",
+    "salary_range": null
+  },
+  {
+    "platform": "maimai",
+    "url": "https://maimai.cn/n/job/geo/-JXltxAcFWxZTVfwbvoOaA",
+    "checked_at": "2026-12-30T08:04:35+08:00",
+    "status": "detail",
+    "title": "ai全栈-商家经营",
+    "company": "小红书",
+    "location": "上海·黄浦区",
+    "summary": "建设商家账号与经营基础设施，将AI用于智能审核、经营助手和风控，并改造存量系统及开发测试流程。本科及以上，3–5年；前后端或移动端至少一端具备大型系统开发经验。Agent/API集成、电商商家后台或账号体系经验优先。",
+    "jd_description": "负责企业专业号及KOS员工号全生命周期基础设施，设计开通、年审和信息变更链路，引入AI优化智能审核、经营助手和风控，建设治理管控能力并重构存量系统。",
+    "requirements": "必需：本科及以上；3–5年；后端需熟悉Java/Go/C++/Python及分布式系统，前端需熟悉React/Vue及大型Web应用，或移动端具备Android/iOS大型App模块开发能力，三端至少擅长其一；具备业务抽象和通用技术方案设计能力。优先：LLM API集成或Agent开发、电商平台、商家后台或账号体系经验。",
+    "salary_range": "30k-60k·16薪"
+  }
+]
